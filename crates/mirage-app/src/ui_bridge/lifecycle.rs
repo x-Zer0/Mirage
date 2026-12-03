@@ -18,6 +18,15 @@ pub(super) fn wire_tray(window: &MainWindow, tray: &AppTray, commands: mpsc::Sen
     let w = window.as_weak();
     let t = tray.as_weak();
     let c = commands.clone();
+    tray.on_show_window(move || {
+        if let (Some(w), Some(t)) = (w.upgrade(), t.upgrade()) {
+            show_window(&w, &t, &c);
+        }
+    });
+
+    let w = window.as_weak();
+    let t = tray.as_weak();
+    let c = commands.clone();
     tray.on_toggle_window(move || {
         let (Some(w), Some(t)) = (w.upgrade(), t.upgrade()) else {
             return;
@@ -92,7 +101,7 @@ pub(super) fn show_window(w: &MainWindow, t: &AppTray, commands: &mpsc::Sender<C
         tracing::warn!(error = %e, "show window failed");
         return;
     }
-    w.window().set_minimized(false);
+    window::activate(w);
     window::refresh(w);
     t.set_window_visible(true);
     send(commands, Command::WindowVisible(true));

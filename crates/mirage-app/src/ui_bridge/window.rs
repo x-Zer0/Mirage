@@ -52,6 +52,15 @@ fn native_handle(window: &slint::Window) -> Option<isize> {
         .flatten()
 }
 
+/// Restore the native window even if Slint's cached minimized state is stale.
+pub(super) fn activate(window: &MainWindow) {
+    window.window().set_minimized(false);
+    window.window().with_winit_window(|w| {
+        w.set_minimized(false);
+        w.focus_window();
+    });
+}
+
 pub(super) fn refresh(window: &MainWindow) {
     window.invoke_refresh_surface();
     window.window().request_redraw();

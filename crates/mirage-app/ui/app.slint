@@ -666,6 +666,7 @@ export component AppTray inherits SystemTrayIcon {
     in-out property <bool> system-proxy;
     in property <bool> tun-wanted;
 
+    callback show-window();
     callback toggle-window();
     callback toggle-connection();
     callback set-system-proxy(bool);
@@ -681,7 +682,7 @@ export component AppTray inherits SystemTrayIcon {
     : state == TrayState.stopping ? "Mirage - 正在断开"
     : "Mirage - 未连接") + (root.detail == "" ? "" : "\n" + root.detail);
 
-    clicked => { root.toggle-window(); }
+    clicked => { root.show-window(); }
 
     Menu {
         MenuItem {
