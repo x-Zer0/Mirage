@@ -37,7 +37,7 @@ pub fn applied_settings(mixed_port: u16, bypass: &str) -> ProxySettings {
     ProxySettings {
         flags: FLAG_DIRECT | FLAG_PROXY,
         server: Some(server_for(mixed_port)),
-        bypass: Some(bypass.to_owned()),
+        bypass: (!bypass.is_empty()).then(|| bypass.to_owned()),
         autoconfig_url: None,
     }
 }

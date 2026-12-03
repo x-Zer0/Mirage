@@ -235,7 +235,11 @@ fn system_proxy_text() -> String {
                 "系统代理：{enabled}\n服务器：{}\n例外：{}\n自动配置脚本：{}\n",
                 settings.server.as_deref().unwrap_or("（无）"),
                 settings.bypass.as_deref().unwrap_or("（无）"),
-                settings.autoconfig_url.as_deref().unwrap_or("（无）")
+                if settings.pac_enabled() {
+                    "已启用"
+                } else {
+                    "未启用"
+                }
             )
         }
         Err(e) => format!("系统代理读取失败：{e}\n"),

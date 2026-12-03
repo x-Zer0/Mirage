@@ -32,6 +32,10 @@ impl ProxySettings {
         self.flags & FLAG_PROXY != 0
     }
 
+    pub fn pac_enabled(&self) -> bool {
+        self.flags & FLAG_PAC != 0
+    }
+
     /// Equality of the parts that decide where traffic goes. Auto-detect is
     /// ignored because Windows may toggle it on its own.
     pub fn same_route(&self, other: &Self) -> bool {
@@ -39,9 +43,11 @@ impl ProxySettings {
         if self.flags & mask != other.flags & mask {
             return false;
         }
-        let proxy_same =
-            !self.proxy_enabled() || (self.server == other.server && self.bypass == other.bypass);
-        let pac_same = self.flags & FLAG_PAC == 0 || self.autoconfig_url == other.autoconfig_url;
+        let proxy_same = !self.proxy_enabled()
+            || (self.server == other.server
+                && self.bypass.as_deref().unwrap_or_default()
+                    == other.bypass.as_deref().unwrap_or_default());
+        let pac_same = !self.pac_enabled() || self.autoconfig_url == other.autoconfig_url;
         proxy_same && pac_same
     }
 }
