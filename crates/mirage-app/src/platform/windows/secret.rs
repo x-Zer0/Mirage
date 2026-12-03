@@ -33,22 +33,22 @@ impl SecretStore {
     }
 
     pub fn put(&self, key: &str, value: &[u8]) -> AppResult<()> {
-        if value.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
-            cred_write(key, value)?; // 先写新值
-            self.remove_file(key); // 成功后删旧文件
-            return Ok(());
+        if value.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize && value != EXTERNAL_MARKER {
+            cred_write(key, value)?;
+            return self.remove_file(key);
         }
+        let already_external = cred_read(key)?.as_deref() == Some(EXTERNAL_MARKER);
         let sealed = dpapi(value, true)?;
         std::fs::create_dir_all(&self.dir).map_err(|e| AppError::storage(STAGE, e))?;
         crate::storage::atomic::write(&self.file_for(key), &sealed)
             .map_err(|e| AppError::storage(STAGE, e))?;
-        match cred_write(key, EXTERNAL_MARKER) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.remove_file(key); // 回滚：删除刚写的文件
-                Err(e)
+        if !already_external && let Err(e) = cred_write(key, EXTERNAL_MARKER) {
+            if let Err(cleanup) = self.remove_file(key) {
+                tracing::warn!(error = %cleanup, "unused credential file not removed");
             }
+            return Err(e);
         }
+        Ok(())
     }
 
     // M19: 返回 Zeroizing<Vec<u8>> 确保离开作用域时擦除
@@ -65,14 +65,14 @@ impl SecretStore {
     }
 
     pub fn delete(&self, key: &str) -> AppResult<()> {
-        self.remove_file(key);
         let target = wide(&format!("{TARGET_PREFIX}{key}"));
         // SAFETY: NUL-terminated target name alive for the call.
         match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) } {
-            Ok(()) => Ok(()),
-            Err(e) if e.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => Ok(()),
-            Err(e) => Err(AppError::storage(STAGE, e)),
+            Ok(()) => {}
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => {}
+            Err(e) => return Err(AppError::storage(STAGE, e)),
         }
+        self.remove_file(key)
     }
 
     fn file_for(&self, key: &str) -> PathBuf {
@@ -80,8 +80,12 @@ impl SecretStore {
         self.dir.join(format!("{}.bin", &digest[..32]))
     }
 
-    fn remove_file(&self, key: &str) {
-        let _ = std::fs::remove_file(self.file_for(key));
+    fn remove_file(&self, key: &str) -> AppResult<()> {
+        match std::fs::remove_file(self.file_for(key)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(AppError::storage(STAGE, e)),
+        }
     }
 }
 

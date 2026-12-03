@@ -355,6 +355,7 @@ impl AppCore {
 
     /// Starts updates for profiles whose interval elapsed (§2: default 24 h).
     pub(super) fn schedule_due_updates(&mut self) {
+        self.retry_profile_removals();
         if self.binary.is_none() {
             return;
         }
@@ -375,8 +376,7 @@ impl AppCore {
         self.updating.remove(&outcome.profile_id);
         let Some(profile) = self.profiles.get_mut(&outcome.profile_id) else {
             self.finish_update_log(&outcome.profile_id, "失败", "配置已删除，更新已取消");
-            // Removed while downloading: drop what the task may have written.
-            let _ = std::fs::remove_dir_all(self.layout.profile_dir(&outcome.profile_id));
+            self.retry_profile_removals();
             self.refresh_profiles_view();
             return;
         };
@@ -470,17 +470,6 @@ impl AppCore {
             return false;
         }
         true
-    }
-
-    /// Profile removal clears its URL or the associated provider account.
-    pub(super) fn forget_secrets(&mut self, profile: &Profile) -> AppResult<()> {
-        match &profile.source {
-            SubscriptionSource::RemoteUrl { url_secret, .. } => self.secrets.delete(url_secret),
-            SubscriptionSource::ProviderAccount { account_id, .. } => {
-                self.remove_account(account_id)
-            }
-            SubscriptionSource::LocalFile { .. } => Ok(()),
-        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Local imports, profile selection/removal and profile list refresh.
 use super::{AppCore, Internal, error_notice, info_notice, pipeline, profile_view::profile_view};
-use crate::domain::error::{AppError, AppErrorKind};
-use crate::domain::model::{Profile, SubscriptionSource, now};
+use crate::domain::error::{AppError, AppErrorKind, AppResult};
+use crate::domain::model::{Profile, ProfileId, SubscriptionSource, now};
 use crate::subscriptions::revisions;
 
 const STAGE: &str = "app.handlers";
@@ -181,49 +181,75 @@ impl AppCore {
         let Some(profile) = self.profiles.get(id).cloned() else {
             return;
         };
-        if let Err(e) = self.forget_secrets(&profile) {
+        let starting_selected = self.profiles.selected_id() == Some(&profile.id)
+            && matches!(
+                self.view.runtime,
+                super::state::RuntimeStatus::Starting | super::state::RuntimeStatus::Restarting
+            );
+        if let Err(e) = self.profiles.commit_removal(&self.layout, id) {
             self.record_operation("删除配置", &profile.name, "手动", "失败", &e.user_message());
             self.view.notice = Some(error_notice(&e));
             return;
         }
-        if self.running.as_ref().is_some_and(|r| r.profile_id == id) {
+        if starting_selected || self.running.as_ref().is_some_and(|r| r.profile_id == id) {
             self.disconnect();
         }
         self.finish_update_log(id, "失败", "配置已删除，更新已取消");
-        if self.profiles.remove(id).is_some() {
-            if self.save_profiles() {
-                self.record_operation(
-                    "删除配置",
-                    &profile.name,
-                    "手动",
-                    "成功",
-                    "配置已从列表删除",
-                );
-            } else {
-                self.record_operation(
-                    "删除配置",
-                    &profile.name,
-                    "手动",
-                    "失败",
-                    "配置列表保存失败",
-                );
-            }
-            if self
-                .queued_reload
-                .as_ref()
-                .is_some_and(|(queued, _)| queued == id)
-            {
-                self.queued_reload = None;
-            }
-            let dir = self.layout.profile_dir(&id.to_owned());
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
-                tracing::warn!(error = %e, "profile directory not removed");
-            }
+        if self
+            .queued_reload
+            .as_ref()
+            .is_some_and(|(queued, _)| queued == id)
+        {
+            self.queued_reload = None;
         }
+        self.record_operation(
+            "删除配置",
+            &profile.name,
+            "手动",
+            "成功",
+            "配置已从列表删除",
+        );
+        self.retry_profile_removals();
         self.refresh_profiles_view();
     }
 
+    pub(super) fn retry_profile_removals(&mut self) {
+        for (id, source) in self.profiles.pending_removals().clone() {
+            // A downloading worker can still create revision files until on_updated.
+            if self.updating.contains(&id) {
+                continue;
+            }
+            if let Err(e) = self.clean_removed_profile(&id, &source) {
+                tracing::warn!(profile = %id, error = %e, "profile cleanup pending");
+            }
+        }
+    }
+
+    fn clean_removed_profile(
+        &mut self,
+        id: &ProfileId,
+        source: &SubscriptionSource,
+    ) -> AppResult<()> {
+        if self.profiles.get(id).is_some() || uuid::Uuid::parse_str(id).is_err() {
+            return Err(AppError::internal(STAGE, "待清理配置 ID 无效"));
+        }
+        match source {
+            SubscriptionSource::LocalFile { .. } => {}
+            SubscriptionSource::RemoteUrl { url_secret, .. } => self.secrets.delete(url_secret)?,
+            SubscriptionSource::ProviderAccount { account_id, .. } => {
+                self.remove_account(account_id)?
+            }
+        }
+        match std::fs::remove_dir_all(self.layout.profile_dir(id)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(AppError::storage(STAGE, e)),
+        }
+        self.profiles.finish_removal(&self.layout, id)
+    }
+
     pub(super) fn refresh_profiles_view(&mut self) {
+        self.view_dirty = true;
         let selected = self.profiles.selected_id().cloned().unwrap_or_default();
         self.view.selected_profile = selected.clone();
         self.view.profiles = self

@@ -55,7 +55,7 @@ pub fn core_path(layout: &Layout) -> PathBuf {
 
 /// `None` when no journal exists.
 pub fn load_sysproxy(layout: &Layout) -> AppResult<Option<SysProxyJournal>> {
-    load_existing(&sysproxy_path(layout))
+    meta::load_optional(&sysproxy_path(layout), STAGE)
 }
 
 pub fn save_sysproxy(layout: &Layout, journal: &mut SysProxyJournal) -> AppResult<()> {
@@ -63,7 +63,7 @@ pub fn save_sysproxy(layout: &Layout, journal: &mut SysProxyJournal) -> AppResul
 }
 
 pub fn load_core(layout: &Layout) -> AppResult<Option<CoreJournal>> {
-    load_existing(&core_path(layout))
+    meta::load_optional(&core_path(layout), STAGE)
 }
 
 pub fn save_core(layout: &Layout, journal: &mut CoreJournal) -> AppResult<()> {
@@ -76,14 +76,4 @@ pub fn remove(path: &Path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => tracing::warn!(error = %e, file = %path.display(), "journal not removed"),
     }
-}
-
-fn load_existing<T>(path: &Path) -> AppResult<Option<T>>
-where
-    T: serde::de::DeserializeOwned + Default,
-{
-    if !path.exists() {
-        return Ok(None);
-    }
-    meta::load(path, STAGE).map(Some)
 }

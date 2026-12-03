@@ -121,7 +121,7 @@ impl AppCore {
                 self.running = Some(running);
                 self.ensure_sysproxy();
                 self.refresh_groups();
-                self.read_core_mode();
+                self.view.routing_mode = None;
                 self.check_connectivity();
                 // The controller address changed with the new process.
                 self.restart_live_streams();
@@ -193,6 +193,7 @@ impl AppCore {
 
     /// User disconnect: system proxy first, then the core (§11.4).
     pub(super) fn disconnect(&mut self) {
+        self.cancel_queued_revision();
         self.view_dirty = true;
         self.connected_since = None;
         self.view.connected_seconds = 0;

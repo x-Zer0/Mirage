@@ -3,6 +3,7 @@
 
 use super::state::{Retry, RuntimeStatus, SettingsView};
 use super::{AppCore, Command, Internal, error_notice, info_notice};
+use crate::cores::mihomo::controller::Controller;
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::domain::model::{EgressPolicy, Ipv6Mode, RoutingMode, SubscriptionSource};
 use crate::platform::windows::autostart;
@@ -19,6 +20,14 @@ const MAX_CONNECTION_LOG_LIMIT: usize = 10_000;
 const MAX_OPERATION_LOG_DAYS: usize = 60;
 /// Window/sidebar size is saved once resizing has been idle this long.
 const GEOMETRY_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(800);
+
+#[derive(Default)]
+pub(super) enum ModeSync {
+    #[default]
+    Idle,
+    InFlight,
+    Queued,
+}
 
 /// Edits from the settings page; validated before anything is saved.
 #[derive(Debug, Clone)]
@@ -61,7 +70,7 @@ impl AppCore {
 
     pub(super) fn set_ui_geometry(&mut self, geometry: meta::UiGeometry) {
         let geometry = geometry.normalized();
-        if self.settings.ui_geometry != geometry {
+        if self.settings_load_error.is_none() && self.settings.ui_geometry != geometry {
             self.settings.ui_geometry = geometry;
             // Each change pushes the deadline back, so only the settled size is written.
             self.ui_geometry_save_at = Some(tokio::time::Instant::now() + GEOMETRY_DEBOUNCE);
@@ -81,7 +90,10 @@ impl AppCore {
         }
     }
 
-    pub(super) fn save_settings_file(&mut self) -> AppResult<()> {
+    pub(super) fn save_settings_file(&self) -> AppResult<()> {
+        if let Some(error) = &self.settings_load_error {
+            return Err(error.clone());
+        }
         meta::save(&self.layout.settings_file(), &self.settings, STAGE)
     }
 
@@ -169,12 +181,12 @@ impl AppCore {
             return;
         }
         if bypass_changed && self.view.system_proxy_active {
-            self.release_sysproxy();
-            self.ensure_sysproxy();
-            self.view.notice = Some(info_notice("设置已保存，系统代理例外列表已更新"));
+            if self.release_sysproxy() && self.ensure_sysproxy() {
+                self.view.notice = Some(info_notice("设置已保存，系统代理例外列表已更新"));
+            }
         } else {
-            if self.view.runtime.is_up() {
-                self.ensure_sysproxy();
+            if self.view.runtime.is_up() && !self.ensure_sysproxy() {
+                return;
             }
             if !autostart_changed {
                 self.view.notice = Some(info_notice("设置已保存"));
@@ -215,11 +227,12 @@ impl AppCore {
     /// User-chosen mode: saved, applied at runtime via `PATCH /configs`, and
     /// written into every later composed config (§9.2).
     pub(super) fn set_routing_mode(&mut self, mode: RoutingMode) {
-        if self.view.routing_mode == Some(mode) {
+        if self.settings.routing_mode == Some(mode) && self.view.routing_mode == Some(mode) {
             return;
         }
-        self.settings.routing_mode = Some(mode);
+        let previous = self.settings.routing_mode.replace(mode);
         if let Err(e) = self.save_settings_file() {
+            self.settings.routing_mode = previous;
             self.record_operation(
                 "修改路由模式",
                 mode.label(),
@@ -230,68 +243,104 @@ impl AppCore {
             self.view.notice = Some(error_notice(&e));
             return;
         }
-        let Some(running) = &self.running else {
-            self.view.routing_mode = Some(mode);
+        if self.running.is_none() {
+            let starting = matches!(
+                self.view.runtime,
+                RuntimeStatus::Starting | RuntimeStatus::Restarting
+            );
+            if !starting {
+                self.view.routing_mode = Some(mode);
+                self.view_dirty = true;
+            }
+            let when = if starting {
+                "内核就绪后"
+            } else {
+                "下次连接"
+            };
             self.record_operation(
                 "修改路由模式",
                 mode.label(),
                 "手动",
                 "成功",
-                "设置已保存，下次连接生效",
+                &format!("设置已保存，{when}生效"),
             );
             let hint = self.mode_rules_hint(mode);
             if !hint.is_empty() {
                 self.view.notice = Some(info_notice(format!(
-                    "已切换为{}模式，下次连接生效{hint}",
+                    "已选择{}模式，{when}生效{hint}",
                     mode.label()
                 )));
             }
             return;
+        }
+        self.sync_routing_mode();
+    }
+
+    pub(super) fn sync_routing_mode(&mut self) {
+        if self.view.runtime != RuntimeStatus::Running {
+            return;
+        }
+        let Some(running) = self.running.as_mut() else {
+            return;
         };
+        if !matches!(running.mode_sync, ModeSync::Idle) {
+            running.mode_sync = ModeSync::Queued;
+            return;
+        }
+        running.mode_sync = ModeSync::InFlight;
         let controller = running.controller.clone();
         let generation = self.generation;
+        let wanted = self.settings.routing_mode;
         self.spawn(async move {
-            let result = controller
-                .patch_configs(serde_json::json!({ "mode": mode.as_str() }))
-                .await;
-            if result.is_ok() {
-                let _ = controller.close_all_connections().await;
-            }
-            Internal::ModeApplied(generation, mode, result)
+            let (actual, result) = sync_controller_mode(&controller, wanted).await;
+            Internal::CoreMode(generation, actual, result)
         });
     }
-    pub(super) fn on_mode_applied(
+
+    pub(super) fn on_core_mode(
         &mut self,
         generation: u64,
-        mode: RoutingMode,
-        result: AppResult<()>,
+        actual: Option<RoutingMode>,
+        result: AppResult<bool>,
     ) {
         if generation != self.generation {
             return;
         }
-        self.record_operation(
-            "修改路由模式",
-            mode.label(),
-            "手动",
-            if result.is_ok() { "成功" } else { "失败" },
-            &result
-                .as_ref()
-                .map(|_| "已生效".to_owned())
-                .unwrap_or_else(|e| e.user_message()),
-        );
-        match result {
-            Ok(()) => {
-                self.view.routing_mode = Some(mode);
-                if let Some(mode) = self.settings.routing_mode {
-                    self.view.notice = Some(info_notice(format!(
-                        "已切换为{}模式{}",
-                        mode.label(),
-                        self.mode_rules_hint(mode)
-                    )));
-                }
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        let queued = matches!(std::mem::take(&mut running.mode_sync), ModeSync::Queued);
+        if self.view.runtime != RuntimeStatus::Running {
+            return; // The reload completion reads the mode again.
+        }
+        if queued {
+            self.sync_routing_mode();
+            return;
+        }
+        self.view.routing_mode = actual;
+        self.view_dirty = true;
+        match (result, self.settings.routing_mode) {
+            (Ok(true), Some(mode)) => {
+                self.record_operation("修改路由模式", mode.label(), "系统", "成功", "已生效");
+                self.view.notice = Some(info_notice(format!(
+                    "已切换为{}模式{}",
+                    mode.label(),
+                    self.mode_rules_hint(mode)
+                )));
                 self.refresh_groups();
             }
-            Err(e) => self.view.notice = Some(error_notice(&e)),
+            (Err(e), Some(mode)) => {
+                self.record_operation(
+                    "修改路由模式",
+                    mode.label(),
+                    "系统",
+                    "失败",
+                    &e.user_message(),
+                );
+                self.view.notice = Some(error_notice(&e));
+            }
+            (Err(e), None) => tracing::debug!(error = %e, "mode not readable"),
+            _ => {}
         }
     }
 
@@ -305,24 +354,6 @@ impl AppCore {
             ""
         } else {
             "；附加规则仅在规则模式下生效"
-        }
-    }
-
-    /// Mode as the running core reports it, when the user never picked one.
-    pub(super) fn read_core_mode(&self) {
-        let Some(running) = &self.running else { return };
-        let controller = running.controller.clone();
-        let generation = self.generation;
-        self.spawn(async move { Internal::CoreMode(generation, controller.mode().await) });
-    }
-
-    pub(super) fn on_core_mode(&mut self, generation: u64, result: AppResult<String>) {
-        if generation != self.generation || self.settings.routing_mode.is_some() {
-            return;
-        }
-        match result {
-            Ok(mode) => self.view.routing_mode = RoutingMode::parse(&mode),
-            Err(e) => tracing::debug!(error = %e, "mode not readable"),
         }
     }
 
@@ -438,6 +469,37 @@ impl AppCore {
             Retry::RevalidateAccount(id) => Command::RevalidateAccount(id),
         };
         self.handle(cmd);
+    }
+}
+
+/// Read after startup or hot reload, which may have used an older preference.
+async fn sync_controller_mode(
+    controller: &Controller,
+    wanted: Option<RoutingMode>,
+) -> (Option<RoutingMode>, AppResult<bool>) {
+    let read = controller
+        .mode()
+        .await
+        .map(|text| RoutingMode::parse(&text));
+    let Some(mode) = wanted else {
+        return match read {
+            Ok(actual) => (actual, Ok(false)),
+            Err(e) => (None, Err(e)),
+        };
+    };
+    let actual = read.ok().flatten();
+    if actual == Some(mode) {
+        return (actual, Ok(false));
+    }
+    match controller
+        .patch_configs(serde_json::json!({ "mode": mode.as_str() }))
+        .await
+    {
+        Ok(()) => {
+            let _ = controller.close_all_connections().await;
+            (Some(mode), Ok(true))
+        }
+        Err(e) => (actual, Err(e)),
     }
 }
 

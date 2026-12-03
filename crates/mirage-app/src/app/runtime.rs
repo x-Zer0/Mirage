@@ -29,6 +29,7 @@ const READY_POLL: Duration = Duration::from_millis(200);
 const STOP_GRACE: Duration = Duration::from_secs(4);
 
 pub struct Running {
+    pub(super) mode_sync: super::settings::ModeSync,
     pub generation: u64,
     pub profile_id: ProfileId,
     pub process: Process,
@@ -123,6 +124,7 @@ pub async fn start(req: StartRequest) -> AppResult<Running> {
     }
     restore_selection(&req.layout, &req.profile.id, &controller).await;
     Ok(Running {
+        mode_sync: super::settings::ModeSync::Idle,
         generation: req.generation,
         profile_id: req.profile.id,
         process,

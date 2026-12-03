@@ -115,10 +115,11 @@ impl AppCore {
             Internal::Updated(outcome, manual) => self.on_updated(*outcome, manual),
             Internal::Reloaded {
                 generation,
+                operation_id,
                 profile_id,
                 revision,
                 outcome,
-            } => self.on_reloaded(generation, profile_id, revision, outcome),
+            } => self.on_reloaded(generation, operation_id, profile_id, revision, outcome),
             Internal::LoopbackListed(result) => self.on_loopback_listed(result),
             Internal::LoopbackSaved(result) => self.on_loopback_saved(result),
             Internal::OverrideChecked {
@@ -147,10 +148,9 @@ impl AppCore {
                 manual,
             } => self.on_account_refreshed(account_id, result, manual),
             Internal::HostsProbed(result) => self.on_hosts_probed(result),
-            Internal::ModeApplied(generation, mode, result) => {
-                self.on_mode_applied(generation, mode, result)
+            Internal::CoreMode(generation, actual, result) => {
+                self.on_core_mode(generation, actual, result)
             }
-            Internal::CoreMode(generation, result) => self.on_core_mode(generation, result),
             Internal::GeoUpdated(result) => self.on_geo_updated(result),
             Internal::DiagnosticsExported(result) => self.on_diagnostics_exported(result),
         }

@@ -16,6 +16,7 @@ impl AppCore {
             return;
         }
         self.view.loopback.loading = true;
+        self.view_dirty = true;
         self.spawn(async move {
             let result = tokio::task::spawn_blocking(loopback::list)
                 .await
@@ -29,6 +30,7 @@ impl AppCore {
 
     pub(super) fn on_loopback_listed(&mut self, result: AppResult<Vec<loopback::AppContainer>>) {
         self.view.loopback.loading = false;
+        self.view_dirty = true;
         match result {
             Ok(apps) => {
                 self.view.loopback.revision += 1;
@@ -49,6 +51,7 @@ impl AppCore {
             return;
         }
         self.view.loopback.saving = true;
+        self.view_dirty = true;
         self.spawn(async move {
             let result = tokio::task::spawn_blocking(move || apply(&states))
                 .await

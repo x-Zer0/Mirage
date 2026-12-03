@@ -14,24 +14,23 @@ impl AppCore {
         rev: RevisionId,
         manual: bool,
     ) {
-        if matches!(
+        let starting = matches!(
             self.view.runtime,
             RuntimeStatus::Starting | RuntimeStatus::Restarting
-        ) && self.profiles.selected_id() == Some(profile_id)
-        {
-            self.queued_reload = Some((profile_id.clone(), rev));
-            return;
-        }
+        ) && self.profiles.selected_id() == Some(profile_id);
         let running_this = self
             .running
             .as_ref()
             .is_some_and(|r| &r.profile_id == profile_id);
-        if running_this && self.view.runtime.is_up() {
-            if self.view.runtime == RuntimeStatus::Reloading {
-                // One commit at a time; the newest candidate wins.
-                self.queued_reload = Some((profile_id.clone(), rev));
-                return;
+        if starting || (running_this && self.view.runtime == RuntimeStatus::Reloading) {
+            if let Some((previous, _)) = self.queued_reload.replace((profile_id.clone(), rev))
+                && &previous != profile_id
+            {
+                self.finish_update_log(&previous, "失败", "配置已切换，等待应用的更新已中断");
             }
+            return;
+        }
+        if running_this && self.view.runtime.is_up() {
             self.begin_reload(profile_id, rev);
             return;
         }
@@ -78,6 +77,9 @@ impl AppCore {
         }
         let generation = self.generation;
         let profile_id = profile_id.clone();
+        let Some(operation_id) = self.update_operations.get(&profile_id).cloned() else {
+            return;
+        };
         self.reset_delay_tests();
         self.suspend_connection_stream();
         self.view.runtime = RuntimeStatus::Reloading;
@@ -86,6 +88,7 @@ impl AppCore {
             let outcome = runtime::reload(req).await;
             Internal::Reloaded {
                 generation,
+                operation_id,
                 profile_id,
                 revision: candidate,
                 outcome,
@@ -96,17 +99,19 @@ impl AppCore {
     pub(super) fn on_reloaded(
         &mut self,
         generation: u64,
+        operation_id: String,
         profile_id: ProfileId,
         revision: RevisionId,
         outcome: ReloadOutcome,
     ) {
-        if self.profiles.get(&profile_id).is_none() {
+        if self.update_operations.get(&profile_id) != Some(&operation_id) {
             return;
         }
-        let current = generation == self.generation;
-        if current && self.view.runtime == RuntimeStatus::Reloading {
-            self.view.runtime = RuntimeStatus::Running;
+        if generation != self.generation || self.view.runtime != RuntimeStatus::Reloading {
+            self.finish_update_log(&profile_id, "失败", "连接已变化，本次更新未提交");
+            return;
         }
+        self.view.runtime = RuntimeStatus::Running;
         let name = self
             .profiles
             .get(&profile_id)
@@ -117,11 +122,9 @@ impl AppCore {
                 tracing::info!(profile = %profile_id, "hot reload applied");
                 let saved = self.mark_good(&profile_id, &revision);
                 self.complete_revision_log(&profile_id, &revision, saved, "新配置已应用");
-                if current {
-                    self.view.notice = Some(info_notice(format!(
-                        "\"{name}\" 已更新并热重载，节点选择已恢复"
-                    )));
-                }
+                self.view.notice = Some(info_notice(format!(
+                    "\"{name}\" 已更新并热重载，节点选择已恢复"
+                )));
             }
             ReloadOutcome::AppliedWithoutOverlay(reason) => {
                 tracing::warn!(profile = %profile_id, %reason, "hot reload applied without overlay");
@@ -132,7 +135,7 @@ impl AppCore {
                     saved,
                     "新配置已应用，附加规则 / Hosts / IPv6 设置未生效",
                 );
-                if current && let Some(running) = self.running.as_mut() {
+                if let Some(running) = self.running.as_mut() {
                     // Not retried until the user changes the overlay again.
                     let failed = std::mem::take(&mut running.user);
                     self.failed_overlay = Some(failed);
@@ -142,10 +145,6 @@ impl AppCore {
                 }
             }
             ReloadOutcome::RolledBack(reason) => {
-                if generation != self.generation {
-                    // Disconnected/stopped; the reload task is stale, no notice.
-                    return;
-                }
                 self.finish_update_log(
                     &profile_id,
                     "失败",
@@ -157,10 +156,6 @@ impl AppCore {
                 )));
             }
             ReloadOutcome::NeedsRestart(reason) => {
-                if generation != self.generation {
-                    // Disconnected/stopped; the reload task is stale, no notice.
-                    return;
-                }
                 self.finish_update_log(
                     &profile_id,
                     "失败",
@@ -170,13 +165,13 @@ impl AppCore {
                 self.view.notice = Some(Notice::error(format!(
                     "\"{name}\" 新版本应用失败, 正在用上一个可用版本重启内核: {reason}"
                 )));
-                if current && let Some(previous) = self.running.take() {
+                if let Some(previous) = self.running.take() {
                     self.view.groups.clear();
                     self.start_after(Some(previous));
                 }
             }
         }
-        if current && self.running.is_some() {
+        if self.running.is_some() {
             self.restart_live_streams();
             self.refresh_groups();
         }
@@ -190,6 +185,13 @@ impl AppCore {
             self.commit_candidate(&id, rev, false);
         }
         self.sync_user_overlay();
+        self.sync_routing_mode();
+    }
+
+    pub(super) fn cancel_queued_revision(&mut self) {
+        if let Some((id, _)) = self.queued_reload.take() {
+            self.finish_update_log(&id, "失败", "连接已停止，等待应用的更新已中断");
+        }
     }
 
     /// Applied (or not running): becomes active and last_good (§8 step 8).

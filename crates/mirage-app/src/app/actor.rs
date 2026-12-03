@@ -35,10 +35,18 @@ impl AppCore {
             view.notice = Some(error_notice(&e));
             profiles::Profiles::empty()
         });
-        let settings = settings.unwrap_or_else(|e| {
-            view.notice = Some(error_notice(&e));
-            SettingsFile::default()
-        });
+        let (settings, settings_load_error) = match settings {
+            Ok(settings) => (settings, None),
+            Err(e) => {
+                let e = e.append(&format!(
+                    "。本次使用临时设置，已暂停写入 {}。请退出后修复该文件或移走备份，再启动 Mirage。",
+                    layout.settings_file().display()
+                ));
+                tracing::warn!(error = %e, "settings file is protected");
+                view.notice = Some(error_notice(&e));
+                (SettingsFile::default(), Some(e))
+            }
+        };
         view.system_proxy_wanted = settings.system_proxy;
         view.tun_wanted = settings.tun_enabled;
         view.service_installed = crate::platform::windows::service::installed();
@@ -73,7 +81,9 @@ impl AppCore {
             delay_tests: Default::default(),
             connectivity_request: 0,
             connectivity_task: None,
+            sysproxy_check_pending: false,
             settings,
+            settings_load_error,
             ui_geometry_save_at: None,
             restart_attempts: 0,
             connection_source: "系统",
@@ -173,6 +183,7 @@ impl AppCore {
     }
 
     fn startup(&mut self) {
+        self.retry_profile_removals();
         if let Err(e) = binary::seed_core_home(&self.layout) {
             self.view.notice = Some(error_notice(&e));
         }

@@ -24,12 +24,13 @@ impl AppCore {
             }
         };
         if self.accounts.by_provider(&provider_id).is_some_and(|a| {
-            a.status == AccountStatus::Validating
+            self.account_removal_pending(&a.id)
+                || a.status == AccountStatus::Validating
                 || a.profile_id
                     .as_ref()
                     .is_some_and(|id| self.updating.contains(id))
         }) {
-            self.view.login_message = Some("正在刷新该账号或订阅，请稍后再登录".into());
+            self.view.login_message = Some("正在更新或清理该账号，请稍后再登录".into());
             return;
         }
         self.view.login_busy = true;
@@ -96,10 +97,10 @@ impl AppCore {
         self.secrets
             .put(&session_key, logged_in.session.expose().as_bytes())?;
         let url_key = format!("account/{id}/subscribe_url");
-        // Clear the old URL before storing the new account's subscription.
-        self.secrets.delete(&url_key)?;
         if let Some(url) = &logged_in.subscribe_url {
             self.secrets.put(&url_key, url.expose().as_bytes())?;
+        } else {
+            self.secrets.delete(&url_key)?;
         }
         self.store_account_identity(&id, &logged_in.identity)?;
         self.view.revealed_account = None;

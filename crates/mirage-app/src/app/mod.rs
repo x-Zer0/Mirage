@@ -66,6 +66,9 @@ struct AppCore {
     connectivity_request: u64,
     connectivity_task: Option<tokio::task::JoinHandle<()>>,
     settings: SettingsFile,
+    /// An ownership read failed before we could enable the system proxy.
+    sysproxy_check_pending: bool,
+    settings_load_error: Option<AppError>,
     /// Pending UI geometry save, deferred until resizing settles.
     ui_geometry_save_at: Option<tokio::time::Instant>,
     /// Consecutive supervised restarts since the core last ran stably (§5.2).

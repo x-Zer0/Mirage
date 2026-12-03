@@ -1,12 +1,13 @@
 //! Profile list persistence (DESIGN.md §13 `profiles.json`).
 
 use crate::domain::error::{AppError, AppResult};
-use crate::domain::model::{Profile, ProfileId};
+use crate::domain::model::{Profile, ProfileId, SubscriptionSource};
 use crate::storage::layout::Layout;
 use crate::storage::meta::{self, ProfilesFile};
 
 const STAGE: &str = "app.profiles";
 
+#[derive(Clone)]
 pub struct Profiles {
     file: ProfilesFile,
 }
@@ -70,5 +71,30 @@ impl Profiles {
             self.file.selected = self.file.profiles.first().map(|p| p.id.clone());
         }
         Some(removed)
+    }
+
+    pub fn commit_removal(&mut self, layout: &Layout, id: &str) -> AppResult<()> {
+        let mut next = self.clone();
+        let removed = next
+            .remove(id)
+            .ok_or_else(|| AppError::internal(STAGE, "配置不存在"))?;
+        next.file
+            .pending_removals
+            .insert(removed.id, removed.source);
+        next.save(layout)?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn pending_removals(&self) -> &std::collections::BTreeMap<ProfileId, SubscriptionSource> {
+        &self.file.pending_removals
+    }
+
+    pub fn finish_removal(&mut self, layout: &Layout, id: &str) -> AppResult<()> {
+        let mut next = self.clone();
+        next.file.pending_removals.remove(id);
+        next.save(layout)?;
+        *self = next;
+        Ok(())
     }
 }

@@ -8,7 +8,6 @@ use super::state::{Connectivity, Retry, RuntimeStatus};
 use super::sysproxy::{self, Restore};
 use super::{AppCore, Internal, connectivity, error_notice, info_notice, runtime};
 use crate::domain::error::{AppError, AppErrorKind};
-use crate::storage::meta;
 use std::time::Duration;
 
 const STAGE: &str = "app.supervise";
@@ -100,6 +99,7 @@ impl AppCore {
     }
 
     fn give_up(&mut self, detail: String) {
+        self.cancel_queued_revision();
         self.connected_since = None;
         self.view.connected_seconds = 0;
         self.update_tun_state(false);
@@ -129,14 +129,23 @@ impl AppCore {
 
     /// After the core became ready: point the system proxy at it if wanted
     /// and not already ours (a restart keeps the earlier transaction).
-    pub(super) fn ensure_sysproxy(&mut self) {
+    pub(super) fn ensure_sysproxy(&mut self) -> bool {
         if !self.view.system_proxy_wanted {
-            return;
+            return true;
         }
-        let ours = sysproxy::still_ours(&self.layout).unwrap_or(false);
+        let ours = match sysproxy::still_ours(&self.layout) {
+            Ok(ours) => ours,
+            Err(e) => {
+                if !self.sysproxy_check_pending {
+                    self.record_operation("检查系统代理", "", "系统", "失败", &e.user_message());
+                    self.view.notice = Some(error_notice(&e));
+                }
+                self.sysproxy_check_pending = !self.view.system_proxy_active;
+                return false;
+            }
+        };
+        self.sysproxy_check_pending = false;
         if !ours {
-            // A stale journal (setting changed meanwhile) must not become `original`.
-            sysproxy::forget(&self.layout);
             // The running core's port: a port edited during a start applies next time.
             let port = self
                 .running
@@ -146,17 +155,19 @@ impl AppCore {
                 self.record_operation("系统代理", "", "系统", "失败", &e.user_message());
                 self.view.notice = Some(error_notice(&e));
                 self.view.system_proxy_active = false;
-                return;
+                return false;
             }
         }
         if !self.view.system_proxy_active {
             self.record_operation("系统代理", "", "系统", "成功", "已开启");
         }
         self.view.system_proxy_active = true;
+        true
     }
 
     /// Restores the system proxy if we still own it (close flow of §11.3).
-    pub(super) fn release_sysproxy(&mut self) {
+    pub(super) fn release_sysproxy(&mut self) -> bool {
+        self.sysproxy_check_pending = false;
         match sysproxy::restore(&self.layout) {
             Ok(outcome) => {
                 if let Some(text) = outcome.notice() {
@@ -170,20 +181,22 @@ impl AppCore {
             Err(e) => {
                 self.record_operation("恢复系统代理", "", "系统", "失败", &e.user_message());
                 self.view.notice = Some(error_notice(&e));
+                return false;
             }
         }
         self.view.system_proxy_active = false;
+        true
     }
 
     pub(super) fn set_system_proxy(&mut self, on: bool) {
-        let changed = self.settings.system_proxy != on;
-        self.settings.system_proxy = on;
-        if let Err(e) = meta::save(&self.layout.settings_file(), &self.settings, STAGE) {
+        let previous = std::mem::replace(&mut self.settings.system_proxy, on);
+        if let Err(e) = self.save_settings_file() {
+            self.settings.system_proxy = previous;
             self.record_operation("修改系统代理设置", "", "手动", "失败", &e.user_message());
             self.view.notice = Some(error_notice(&e));
             return;
         }
-        if changed {
+        if previous != on {
             self.record_operation(
                 "修改系统代理设置",
                 "",
@@ -210,6 +223,9 @@ impl AppCore {
     /// user turns the switch on again or reconnects.
     pub(super) fn watch_sysproxy(&mut self) {
         if !self.view.system_proxy_active {
+            if self.sysproxy_check_pending && self.view.runtime.is_up() {
+                self.ensure_sysproxy();
+            }
             return;
         }
         match sysproxy::still_ours(&self.layout) {

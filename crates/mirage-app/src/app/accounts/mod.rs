@@ -164,54 +164,31 @@ impl AppCore {
 
     /// Deleting an account-backed profile also clears its local account data.
     pub(in crate::app) fn remove_account(&mut self, id: &str) -> AppResult<()> {
-        let Some(account) = self.accounts.get(id).cloned() else {
-            return Ok(());
-        };
-        // Take a snapshot before deleting secrets
-        let identity_val = self.secrets.get(&identity_key(id)).ok().flatten();
-        let session_val = account
-            .session_secret
-            .as_ref()
-            .and_then(|k| self.secrets.get(k).ok().flatten());
-        let subscribe_val = account
-            .subscribe_secret
-            .as_ref()
-            .and_then(|k| self.secrets.get(k).ok().flatten());
-
-        self.secrets.delete(&identity_key(id))?;
-        for key in [&account.session_secret, &account.subscribe_secret]
-            .into_iter()
-            .flatten()
-        {
-            self.secrets.delete(key)?;
+        // Keep the durable references until every associated secret is gone.
+        let mut stored = Accounts::load(&self.layout)?;
+        if let Some(account) = stored.get(id).or_else(|| self.accounts.get(id)) {
+            self.secrets.delete(&identity_key(id))?;
+            for key in [&account.session_secret, &account.subscribe_secret]
+                .into_iter()
+                .flatten()
+            {
+                self.secrets.delete(key)?;
+            }
+            stored.file.accounts.retain(|a| a.id != id);
+            stored.save(&self.layout)?;
         }
-        let index = self
-            .accounts
-            .file
-            .accounts
-            .iter()
-            .position(|a| a.id == id)
-            .unwrap();
-        self.accounts.file.accounts.remove(index);
-        if let Err(e) = self.accounts.save(&self.layout) {
-            // Rollback: restore account and secrets
-            self.accounts.file.accounts.insert(index, account.clone());
-            if let Some(val) = &identity_val {
-                let _ = self.secrets.put(&identity_key(id), val);
-            }
-            if let (Some(key), Some(val)) = (account.session_secret.as_ref(), &session_val) {
-                let _ = self.secrets.put(key, val);
-            }
-            if let (Some(key), Some(val)) = (account.subscribe_secret.as_ref(), &subscribe_val) {
-                let _ = self.secrets.put(key, val);
-            }
-            return Err(e);
-        }
+        self.accounts.file.accounts.retain(|a| a.id != id);
         self.view.revealed_account = None;
         self.validating_prev.remove(id);
         self.view.login_message = None;
         self.refresh_accounts_view();
         Ok(())
+    }
+
+    pub(super) fn account_removal_pending(&self, id: &str) -> bool {
+        self.profiles.pending_removals().values().any(|s| {
+            matches!(s, SubscriptionSource::ProviderAccount { account_id, .. } if account_id == id)
+        })
     }
 
     /// Plan for updating an account-backed profile; errors explain why not.

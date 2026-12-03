@@ -13,7 +13,7 @@ const STARTUP_CHECK_FALLBACK: Duration = Duration::from_secs(60);
 
 impl AppCore {
     pub(in crate::app) fn revalidate_account(&mut self, id: &str, manual: bool) {
-        if self.view.login_busy {
+        if self.view.login_busy || self.account_removal_pending(id) {
             return;
         }
         let Some(account) = self.accounts.get(id).cloned() else {
@@ -80,6 +80,9 @@ impl AppCore {
         manual: bool,
     ) {
         let previous = self.validating_prev.remove(&id);
+        if self.account_removal_pending(&id) {
+            return;
+        }
         let Some(account) = self.accounts.get_mut(&id) else {
             return;
         };

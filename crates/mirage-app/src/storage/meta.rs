@@ -9,11 +9,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfilesFile {
     pub selected: Option<ProfileId>,
     pub profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_removals: BTreeMap<ProfileId, crate::domain::model::SubscriptionSource>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -69,6 +71,16 @@ impl UiGeometry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsFile {
+    // Accepted from older releases and omitted on the next successful save.
+    #[serde(default, skip_serializing, rename = "tun_disable_system_proxy")]
+    _legacy_tun_disable_system_proxy: bool,
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "schema_version",
+        deserialize_with = "legacy_schema"
+    )]
+    _legacy_schema: (),
     #[serde(default)]
     pub ui_geometry: UiGeometry,
     #[serde(default = "default_true")]
@@ -115,6 +127,8 @@ pub struct SettingsFile {
 impl Default for SettingsFile {
     fn default() -> Self {
         Self {
+            _legacy_tun_disable_system_proxy: false,
+            _legacy_schema: (),
             ui_geometry: UiGeometry::default(),
             system_proxy: true,
             auto_connect: false,
@@ -137,6 +151,16 @@ impl Default for SettingsFile {
             unified_delay: true,
         }
     }
+}
+
+fn legacy_schema<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+    let version = u32::deserialize(input)?;
+    if version > 1 {
+        return Err(serde::de::Error::custom(format!(
+            "不支持的设置版本 {version}"
+        )));
+    }
+    Ok(())
 }
 
 fn default_mixed_port() -> u16 {
@@ -167,12 +191,21 @@ pub fn load<T>(path: &Path, stage: &'static str) -> AppResult<T>
 where
     T: DeserializeOwned + Default,
 {
+    Ok(load_optional(path, stage)?.unwrap_or_default())
+}
+
+pub fn load_optional<T: DeserializeOwned>(
+    path: &Path,
+    stage: &'static str,
+) -> AppResult<Option<T>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(AppError::storage(stage, e)),
     };
-    serde_json::from_slice(&bytes).map_err(|e| AppError::storage(stage, e))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| AppError::storage(stage, e))
 }
 
 pub fn save<T: Serialize>(path: &Path, value: &T, stage: &'static str) -> AppResult<()> {

@@ -119,6 +119,7 @@ pub(super) enum Internal {
     Updated(Box<pipeline::UpdateOutcome>, bool),
     Reloaded {
         generation: u64,
+        operation_id: String,
         profile_id: ProfileId,
         revision: RevisionId,
         outcome: runtime::ReloadOutcome,
@@ -153,8 +154,7 @@ pub(super) enum Internal {
         manual: bool,
     },
     HostsProbed(Result<crate::providers::ziyoumao::bootstrap::Discovery, AppError>),
-    ModeApplied(u64, RoutingMode, Result<(), AppError>),
-    CoreMode(u64, Result<String, AppError>),
+    CoreMode(u64, Option<RoutingMode>, Result<bool, AppError>),
     GeoUpdated(Result<(), AppError>),
     /// Diagnostics bundle written (or the user cancelled the save dialog).
     DiagnosticsExported(Result<Option<diagnostics::Bundle>, AppError>),
