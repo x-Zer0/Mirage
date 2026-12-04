@@ -9,12 +9,12 @@
 //! Core logs are redacted on export because mihomo writes them itself: the
 //! application log already went through the filter in `logging`, but nothing
 //! guarantees the same of a node password echoed by the core. Redacting again
-//! is idempotent, so both are passed through `redact_text`.
+//! is idempotent, so both are passed through `redact_log`.
 
 use crate::cores::mihomo::binary::{self, CoreBinary};
 use crate::domain::error::{AppError, AppResult};
 use crate::domain::model::{Profile, SubscriptionSource};
-use crate::domain::redact::redact_text;
+use crate::domain::redact::redact_log;
 use crate::platform::windows::{conflict, registry, sysproxy};
 use crate::storage::layout::Layout;
 use crate::storage::zip::ZipWriter;
@@ -56,12 +56,12 @@ pub fn export(layout: &Layout, path: &Path, inputs: &Inputs<'_>) -> AppResult<Bu
     //    written before a rule was added), so the bundle is filtered again:
     //    redaction is idempotent and this is the artifact users hand out.
     for (name, text) in log_entries(&layout.logs, "logs/mirage") {
-        zip.add_text(&name, &redact_text(&text));
+        zip.add_text(&name, &redact_log(&text));
         entries.push(name);
     }
     // 2. Core logs (§18), redacted here as described above.
     for (name, text) in log_entries(&layout.core_home.join("logs"), "logs/core") {
-        let redacted = redact_text(&text).into_owned();
+        let redacted = redact_log(&text).into_owned();
         zip.add_text(&name, &redacted);
         entries.push(name);
     }
@@ -72,7 +72,7 @@ pub fn export(layout: &Layout, path: &Path, inputs: &Inputs<'_>) -> AppResult<Bu
     //    Credential Manager, and the file holds only references).
     let settings = std::fs::read_to_string(layout.settings_file()).unwrap_or_default();
     if !settings.is_empty() {
-        zip.add_text("settings.json", &redact_text(&settings));
+        zip.add_text("settings.json", &redact_log(&settings));
         entries.push("settings.json".into());
     }
 
@@ -83,11 +83,11 @@ pub fn export(layout: &Layout, path: &Path, inputs: &Inputs<'_>) -> AppResult<Bu
     // 5. Last `-t` output and the composer's policy notes (§9.5).
     zip.add_text(
         "check.txt",
-        &section(
+        &redact_log(&section(
             "最近一次配置校验输出",
             inputs.check_lines,
             inputs.policy_notes,
-        ),
+        )),
     );
     entries.push("check.txt".into());
 
@@ -158,7 +158,7 @@ fn read_tail(path: &Path, max: usize) -> std::io::Result<String> {
         .iter()
         .position(|b| *b == b'\n')
         .map(|i| start + i + 1)
-        .unwrap_or(start);
+        .unwrap_or(data.len());
     Ok(format!(
         "（只保留最后 {} KiB）\n{}",
         max / 1024,
@@ -195,7 +195,7 @@ fn profile_summary(profiles: &[Profile]) -> String {
                 .and_then(|f| f.error.as_deref())
                 // A fetch error is usually "HTTP 401 <url>": the URL carries
                 // the token, so it is filtered like a log line.
-                .map(|e| format!("｜最近失败：{}", redact_text(e)))
+                .map(|e| format!("｜最近失败：{}", redact_log(e)))
                 .unwrap_or_default()
         );
     }
@@ -304,7 +304,7 @@ fn add_service_logs(zip: &mut ZipWriter, entries: &mut Vec<String>) {
         (root.join("tun-home").join("logs"), "logs/tun-core"),
     ] {
         for (name, text) in log_entries(&dir, prefix) {
-            zip.add_text(&name, &redact_text(&text));
+            zip.add_text(&name, &redact_log(&text));
             entries.push(name);
         }
     }

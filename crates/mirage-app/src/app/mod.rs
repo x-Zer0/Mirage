@@ -69,6 +69,8 @@ struct AppCore {
     /// Only the newest requested profile may commit after its preflight.
     profile_switch_request: u64,
     profile_switch: Option<profile_switch::PendingSwitch>,
+    /// The switch worker owns the listener until it starts, restores or stops its core.
+    switch_in_flight: bool,
     delay_tests: delays::DelayTests,
     connectivity_request: u64,
     connectivity_task: Option<tokio::task::JoinHandle<()>>,
@@ -109,17 +111,25 @@ struct AppCore {
     scripts: crate::overrides::scripts::ScriptsFile,
     /// Zero until the script index has been loaded successfully.
     scripts_revision: i32,
+    /// Only the latest preview for the current inputs may open the dialog.
+    final_rules_request: u64,
     /// Script ids with a download/refresh in flight.
     scripts_fetching: HashSet<crate::overrides::scripts::ScriptId>,
-    /// Ephemeral execution failures, keyed by script ID rather than display name.
-    script_errors: HashMap<crate::overrides::scripts::ScriptId, script_status::ScriptRuntimeError>,
+    /// Last checked combination and its outcome for each profile in this session.
+    script_checks: HashMap<ProfileId, script_status::ScriptCheckResult>,
+    running_script_error: Option<(script_status::ScriptCheck, AppError)>,
+    offline_check_request: u64,
     /// Overlay and script key of the last failed reload; not retried until either changes.
     failed_overlay: Option<(
         crate::cores::mihomo::compose::UserOverlay,
         Vec<(String, String)>,
     )>,
     /// Overlay the rules page just checked with `-t`; spares the reload a second check.
-    checked_overlay: Option<runtime::CheckedOverlay>,
+    checked_overlay: Option<(
+        u64,
+        script_status::ScriptCheck,
+        crate::cores::mihomo::compose::Composed,
+    )>,
     internal_tx: mpsc::UnboundedSender<Internal>,
     internal_rx: Option<mpsc::UnboundedReceiver<Internal>>,
 }

@@ -40,6 +40,7 @@ impl AppCore {
             return;
         }
         self.view.tun_wanted = on;
+        self.refresh_scripts_view();
         self.settings.tun_enabled = on;
         if let Err(e) = self.save_settings_file() {
             tracing::warn!(error = %e, "save TUN preference failed");
@@ -150,6 +151,7 @@ impl AppCore {
                 );
                 if !install {
                     self.view.tun_wanted = false;
+                    self.refresh_scripts_view();
                 }
                 self.view.notice = Some(info_notice(if install {
                     "TUN 辅助服务已安装 / 更新"

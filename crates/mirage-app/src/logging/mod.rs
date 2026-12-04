@@ -4,7 +4,7 @@
 
 mod rolling;
 
-use crate::domain::redact::redact_text;
+use crate::domain::redact::redact_log;
 pub use rolling::{MAX_FILE_BYTES, RollingWriter, newest_segment};
 use std::io::{self, Write};
 use std::path::Path;
@@ -71,6 +71,6 @@ impl Drop for RedactingWriter {
         }
         let text = String::from_utf8_lossy(&self.buf);
         // Logging must never panic or fail the caller; a dropped line is acceptable.
-        let _ = self.inner.write_all(redact_text(&text).as_bytes());
+        let _ = self.inner.write_all(redact_log(&text).as_bytes());
     }
 }

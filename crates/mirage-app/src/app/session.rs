@@ -59,43 +59,48 @@ impl AppCore {
             self.view.notice = Some(info_notice("请先导入并选择一个配置"));
             return;
         };
-        self.reset_delay_tests();
-        self.generation += 1;
-        let generation = self.generation;
-        self.reset_connectivity();
-        self.view.runtime = RuntimeStatus::Starting;
-        self.view_dirty = true;
-        self.view.error = None;
-        let req = runtime::StartRequest {
-            generation,
-            layout: self.layout.clone(),
-            binary,
-            profile,
-            mixed_port: self.view.mixed_port,
-            allow_lan: self.settings.allow_lan,
-            mode: self.settings.routing_mode,
-            tun: self.view.tun_wanted,
-            user: self.user_overlay(),
-            scripts: self.scripts.scripts.clone(),
+        let Some(req) = self.profile_check(&profile, self.user_overlay()) else {
+            self.view.notice = Some(info_notice("该配置没有可用版本"));
+            return;
         };
-        let checked = self.script_check(&req.profile.id);
+        let checked = self.script_check(&profile.id);
+        let layout = self.layout.clone();
+        let generation = self.begin_start();
         self.spawn(async move {
             if let Some(previous) = previous {
-                runtime::stop(previous, &req.layout).await;
+                runtime::stop(previous, &layout).await;
             }
-            Internal::Started(generation, checked, Box::new(runtime::start(req).await))
+            let prepared = runtime::prepare_start(req).await;
+            let check_error = prepared.as_ref().err().cloned();
+            let result = match prepared {
+                Ok(prepared) => {
+                    runtime::start_prepared(&layout, &binary, generation, prepared).await
+                }
+                Err(error) => Err(error),
+            };
+            Internal::Started(generation, checked, check_error, Box::new(result))
         });
+    }
+
+    pub(super) fn begin_start(&mut self) -> u64 {
+        self.reset_delay_tests();
+        self.reset_connectivity();
+        self.generation += 1;
+        self.view.runtime = RuntimeStatus::Starting;
+        self.offline_check_request += 1;
+        self.running_script_error = None;
+        self.refresh_scripts_view();
+        self.view_dirty = true;
+        self.view.error = None;
+        self.checked_overlay = None;
+        self.generation
     }
 
     pub(super) fn on_started(
         &mut self,
         generation: u64,
-        checked: super::script_status::ScriptCheck,
         result: Result<runtime::Running, AppError>,
     ) {
-        if generation == self.generation {
-            self.finish_script_check(&checked, result.as_ref().err());
-        }
         match result {
             Ok(running) if generation == self.generation => {
                 if self.view.runtime == RuntimeStatus::Restarting {
@@ -185,6 +190,7 @@ impl AppCore {
                         e.kind.label().to_owned()
                     };
                     self.view.runtime = RuntimeStatus::Failed(reason);
+                    self.refresh_scripts_view();
                     self.view.notice = Some(error_notice(&e).with_retry(Retry::Connect));
                 }
             }
@@ -216,10 +222,16 @@ impl AppCore {
         self.reset_delay_tests();
         self.reset_connectivity();
         let Some(running) = self.running.take() else {
-            self.view.runtime = RuntimeStatus::Stopped;
+            self.view.runtime = if self.switch_in_flight {
+                RuntimeStatus::Stopping
+            } else {
+                RuntimeStatus::Stopped
+            };
+            self.refresh_scripts_view();
             return;
         };
         self.view.runtime = RuntimeStatus::Stopping;
+        self.refresh_scripts_view();
         let layout = self.layout.clone();
         let generation = self.generation;
         self.spawn(async move {

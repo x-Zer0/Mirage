@@ -33,6 +33,7 @@ pub struct Running {
     pub(super) mode_sync: super::settings::ModeSync,
     pub generation: u64,
     pub profile_id: ProfileId,
+    pub revision: RevisionId,
     pub process: Process,
     pub controller: Controller,
     pub controller_addr: SocketAddr,
@@ -50,56 +51,78 @@ pub struct Running {
     pub started_at: Instant,
 }
 
-pub struct StartRequest {
-    pub generation: u64,
-    pub layout: Layout,
-    pub binary: CoreBinary,
-    pub profile: Profile,
-    pub mixed_port: u16,
-    pub allow_lan: bool,
-    pub mode: Option<RoutingMode>,
-    pub tun: bool,
-    pub user: UserOverlay,
-    /// Global ordered override-script list snapshot at start time.
-    pub scripts: Vec<ScriptEntry>,
+/// Everything required to launch an already checked YAML, or restart the exact
+/// configuration that was running before a failed switch.
+pub struct PreparedStart {
+    profile_id: ProfileId,
+    revision: RevisionId,
+    mixed_port: u16,
+    allow_lan: bool,
+    tun: bool,
+    controller_addr: SocketAddr,
+    secret: String,
+    user: UserOverlay,
+    scripts_key: Vec<(String, String)>,
+    yaml: String,
+    check_lines: Vec<String>,
+    policy_notes: Vec<String>,
 }
 
-pub async fn start(req: StartRequest) -> AppResult<Running> {
-    let rev_id = req
-        .profile
-        .active_revision
-        .clone()
-        .ok_or_else(|| AppError::new(AppErrorKind::NotAConfig, STAGE, "该配置没有可用版本"))?;
+pub async fn prepare_start(mut req: pipeline::OverlayCheck) -> AppResult<PreparedStart> {
+    let controller_addr = free_loopback_addr()?;
+    req.controller = Some((controller_addr, random_secret()?));
+    let prepared = pipeline::check_overlay(&req).await?;
+    Ok(PreparedStart {
+        profile_id: req.profile.id,
+        revision: req.revision,
+        mixed_port: req.mixed_port,
+        allow_lan: req.allow_lan,
+        tun: req.tun,
+        controller_addr,
+        secret: req.controller.expect("set above").1,
+        user: req.user,
+        scripts_key: prepared.scripts_key,
+        yaml: prepared.composed.yaml,
+        check_lines: prepared.report.lines,
+        policy_notes: prepared.composed.policy_notes,
+    })
+}
+
+pub fn snapshot_start(layout: &Layout, running: &Running) -> AppResult<PreparedStart> {
+    Ok(PreparedStart {
+        profile_id: running.profile_id.clone(),
+        revision: running.revision.clone(),
+        mixed_port: running.mixed_port,
+        allow_lan: running.allow_lan,
+        tun: running.process.service().is_some(),
+        controller_addr: running.controller_addr,
+        secret: running.secret.clone(),
+        user: running.user.clone(),
+        scripts_key: running.scripts_key.clone(),
+        yaml: std::fs::read_to_string(layout.run_config())
+            .map_err(|e| AppError::storage(STAGE, e))?,
+        check_lines: running.check_lines.clone(),
+        policy_notes: running.policy_notes.clone(),
+    })
+}
+
+pub async fn start_prepared(
+    layout: &Layout,
+    binary: &CoreBinary,
+    generation: u64,
+    req: PreparedStart,
+) -> AppResult<Running> {
     if !req.tun
-        && req.layout.recovery.join("tun.json").exists()
+        && layout.recovery.join("tun.json").exists()
         && crate::platform::windows::service::installed()
     {
         crate::cores::mihomo::service::cleanup().await?;
-        journal::remove(&req.layout.recovery.join("tun.json"));
+        journal::remove(&layout.recovery.join("tun.json"));
     }
     ensure_port_free(req.mixed_port, req.allow_lan)?;
-    let controller_addr = free_loopback_addr()?;
-    let secret = random_secret()?;
-
-    let raw = revisions::read_raw(&req.layout, &req.profile, &rev_id)?;
-    let scripted = pipeline::build_scripted(&req.layout, &req.scripts, &raw)?;
-    let scripts_key = scripted.executed.clone();
-    let overlay = ManagedOverlay {
-        mixed_port: req.mixed_port,
-        allow_lan: req.allow_lan,
-        controller: controller_addr,
-        secret: &secret,
-        log_level: CORE_LOG_LEVEL,
-        profile_id: &req.profile.id,
-        mode: req.mode,
-        tun: req.tun,
-        user: &req.user,
-    };
-    let prepared =
-        pipeline::prepare(&req.binary, &req.layout, &rev_id, &raw, &scripted, &overlay).await?;
-    let run_config = req.layout.run_config();
-    atomic::write(&run_config, prepared.composed.yaml.as_bytes())
-        .map_err(|e| AppError::storage(STAGE, e))?;
+    let controller_addr = req.controller_addr;
+    let run_config = layout.run_config();
+    atomic::write(&run_config, req.yaml.as_bytes()).map_err(|e| AppError::storage(STAGE, e))?;
 
     // §18: the core log uses the same bounded rolling scheme as the app log;
     // this is the stem, and the writer stamps the dated file names itself.
@@ -110,60 +133,59 @@ pub async fn start(req: StartRequest) -> AppResult<Running> {
             .join("logs")
             .join("core.log")
     } else {
-        req.layout.core_log_stem()
+        layout.core_log_stem()
     };
-    let controller = Controller::new(controller_addr, &secret)?;
-    let process = launch(
-        &req,
-        &prepared.composed.yaml,
-        controller_addr,
-        &secret,
-        &log_file,
-    )
-    .await?;
+    let controller = Controller::new(controller_addr, &req.secret)?;
+    let process = match launch(layout, binary, &req, &log_file).await {
+        Ok(process) => process,
+        Err(error) => {
+            remove_run_config(layout);
+            return Err(error);
+        }
+    };
     tracing::info!(pid = process.pid(), %controller_addr, "core spawned");
     if let Err(e) = wait_ready(&process, &controller, req.mixed_port, &log_file).await {
         if process.terminate(STOP_GRACE).await {
-            journal::remove(&req.layout.recovery.join("tun.json"));
+            journal::remove(&layout.recovery.join("tun.json"));
         }
-        journal::remove(&journal::core_path(&req.layout));
-        remove_run_config(&req.layout);
+        journal::remove(&journal::core_path(layout));
+        remove_run_config(layout);
         return Err(e);
     }
-    restore_selection(&req.layout, &req.profile.id, &controller).await;
+    restore_selection(layout, &req.profile_id, &controller).await;
     Ok(Running {
         mode_sync: super::settings::ModeSync::Idle,
-        generation: req.generation,
-        profile_id: req.profile.id,
+        generation,
+        profile_id: req.profile_id,
+        revision: req.revision,
         process,
         controller,
         controller_addr,
-        secret,
+        secret: req.secret,
         mixed_port: req.mixed_port,
         allow_lan: req.allow_lan,
         log_file,
-        check_lines: prepared.report.lines,
-        policy_notes: prepared.composed.policy_notes,
+        check_lines: req.check_lines,
+        policy_notes: req.policy_notes,
         user: req.user,
-        scripts_key,
+        scripts_key: req.scripts_key,
         started_at: Instant::now(),
     })
 }
 
 async fn launch(
-    req: &StartRequest,
-    yaml: &str,
-    controller: SocketAddr,
-    secret: &str,
+    layout: &Layout,
+    binary: &CoreBinary,
+    req: &PreparedStart,
     log_file: &std::path::Path,
 ) -> AppResult<Process> {
     if req.tun {
-        let path = req.layout.recovery.join("tun.json");
+        let path = layout.recovery.join("tun.json");
         match ServiceProcess::start(
-            yaml.to_owned(),
-            req.profile.id.clone(),
-            controller.port(),
-            secret.to_owned(),
+            req.yaml.clone(),
+            req.profile_id.clone(),
+            req.controller_addr.port(),
+            req.secret.clone(),
             req.allow_lan,
             &path,
         )
@@ -180,14 +202,14 @@ async fn launch(
         }
     }
     let process = process::spawn(CoreCommand {
-        exe: req.binary.exe.clone(),
-        home_dir: req.layout.core_home.clone(),
-        config_file: req.layout.run_config(),
-        controller,
-        secret: secret.to_owned(),
+        exe: binary.exe.clone(),
+        home_dir: layout.core_home.clone(),
+        config_file: layout.run_config(),
+        controller: req.controller_addr,
+        secret: req.secret.clone(),
         log_file: log_file.to_path_buf(),
     })?;
-    record_core(&req.layout, process.pid);
+    record_core(layout, process.pid);
     Ok(Process::Direct(process))
 }
 pub struct ReloadRequest {
@@ -208,18 +230,6 @@ pub struct ReloadRequest {
     pub fallback: Option<RevisionId>,
     /// Global ordered override-script list snapshot at reload time.
     pub scripts: Vec<ScriptEntry>,
-}
-
-/// An overlay `mihomo -t` already accepted on the rules page, so the hot
-/// reload that follows the save can skip a second check (iteration 2 §1.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckedOverlay {
-    pub profile_id: ProfileId,
-    pub revision: RevisionId,
-    pub tun: bool,
-    pub user: UserOverlay,
-    /// Script execution-order key that was validated alongside this overlay.
-    pub scripts_key: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -247,21 +257,22 @@ pub enum OverlayOutcome {
     NeedsRestart(String),
 }
 
-/// Re-composes the running revision with a changed user overlay: `-t`
-/// first (unless `checked`), then hot reload, falling back to the saved run YAML
-/// (iteration 2 §1.3). The revision itself is never marked invalid by an
-/// overlay failure.
-pub async fn reapply(req: ReloadRequest, checked: bool) -> OverlayOutcome {
-    let rev = &req.candidate;
-    let composed = match compose_revision(&req, rev, &req.user) {
-        Ok(composed) => composed,
-        Err(e) => return OverlayOutcome::Rejected(e),
+/// Hot reload only the YAML that passed the check, falling back to the saved run YAML.
+pub async fn reapply(req: ReloadRequest, checked: Option<Composed>) -> OverlayOutcome {
+    let composed = match checked {
+        Some(composed) => composed,
+        None => {
+            let composed = match compose_revision(&req, &req.candidate, &req.user) {
+                Ok(composed) => composed,
+                Err(e) => return OverlayOutcome::Rejected(e),
+            };
+            if let Err(e) = check::check(&req.binary, &req.layout, &new_id(), &composed.yaml).await
+            {
+                return OverlayOutcome::Rejected(e);
+            }
+            composed
+        }
     };
-    if !checked
-        && let Err(e) = check::check(&req.binary, &req.layout, &new_id(), &composed.yaml).await
-    {
-        return OverlayOutcome::Rejected(e);
-    }
     let previous = match snapshot_run_config(&req) {
         Ok(previous) => previous,
         Err(e) => return OverlayOutcome::Rejected(e),
@@ -301,7 +312,7 @@ fn snapshot_run_config(req: &ReloadRequest) -> AppResult<Composed> {
 pub async fn reload(req: ReloadRequest) -> ReloadOutcome {
     if req.scripts.iter().any(|entry| entry.enabled) {
         let user = req.user.clone();
-        return match reapply(req, false).await {
+        return match reapply(req, None).await {
             OverlayOutcome::Applied => ReloadOutcome::Applied {
                 user,
                 skipped_overlay: None,

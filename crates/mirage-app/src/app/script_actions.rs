@@ -8,7 +8,8 @@
 use super::state::{Notice, RuntimeStatus};
 use super::{AppCore, Internal, error_notice, info_notice};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
-use crate::domain::model::{DEFAULT_SUBSCRIPTION_UA, EgressPolicy, new_id, now};
+use crate::domain::model::{DEFAULT_SUBSCRIPTION_UA, EgressPolicy, now};
+use crate::domain::redact::{SecretString, redact_log};
 use crate::overrides::scripts::{self, ScriptEntry, ScriptId, ScriptUiEntry, ScriptsFile};
 use crate::subscriptions::fetch::{Descriptor, download};
 use reqwest::Url;
@@ -48,7 +49,7 @@ impl AppCore {
 
     /// Re-download one script's body.
     pub(super) fn refresh_script(&mut self, id: String) {
-        if self.scripts_fetching.contains(&id) {
+        if self.scripts_revision == 0 || self.scripts_fetching.contains(&id) {
             return;
         }
         let Some(entry) = self.scripts.scripts.iter_mut().find(|s| s.id == id) else {
@@ -57,6 +58,7 @@ impl AppCore {
         // Keep this attempt in memory even if persisting its result fails.
         entry.last_fetched = Some(now());
         let entry = entry.clone();
+        let url = self.load_url(&entry.url_secret);
         self.scripts_fetching.insert(id.clone());
         self.refresh_scripts_view();
 
@@ -67,9 +69,12 @@ impl AppCore {
         self.spawn(async move {
             let _permit = permits.acquire_owned().await;
             let name = entry.name.clone();
-            let result = download_script(&entry, egress, core_port)
-                .await
-                .map(|content| (entry, content));
+            let result = match url {
+                Ok(url) => download_script(url, &name, egress, core_port)
+                    .await
+                    .map(|content| (entry, content)),
+                Err(e) => Err(e),
+            };
             Internal::ScriptDownloaded {
                 existing_id: Some(id),
                 name,
@@ -92,46 +97,19 @@ impl AppCore {
                 return;
             }
         }
-        let result = result.and_then(|(entry, source)| {
-            let mut updated = self.scripts.scripts.clone();
-            let target = match updated.iter().position(|s| s.id == entry.id) {
-                Some(i) => i,
-                None => {
-                    if updated.len() >= scripts::MAX_SCRIPTS {
-                        return Err(AppError::new(
-                            AppErrorKind::InvalidInput,
-                            STAGE,
-                            "脚本列表已满",
-                        ));
-                    }
-                    updated.insert(0, entry);
-                    0
-                }
-            };
-            updated[target].store_download(&self.layout, source)?;
-            Ok(ScriptsFile { scripts: updated })
-        });
-        match result {
-            Ok(file) => {
-                let committed = self.commit_scripts(file, existing_id.is_none());
-                scripts::prune_content(&self.layout, &self.scripts);
-                if !committed {
-                    return;
-                }
-                if self.running.is_some() {
-                    let action = if existing_id.is_some() {
-                        "已刷新"
-                    } else {
-                        "已添加"
-                    };
-                    self.apply_saved_scripts(&format!("脚本「{name}」{action}"));
+        match result.and_then(|(entry, source)| self.save_download(entry, source)) {
+            Ok(false) => {}
+            Ok(true) => {
+                let action = if existing_id.is_some() {
+                    "已刷新"
                 } else {
-                    self.view.notice = Some(info_notice(format!("脚本「{name}」已下载")));
-                }
+                    "已添加"
+                };
+                self.apply_saved_scripts(&format!("脚本「{name}」{action}"));
             }
             Err(e) => {
                 // Record error on the entry without removing it.
-                let err_msg = e.user_message();
+                let err_msg = redact_log(&e.user_message()).into_owned();
                 if let Some(id) = existing_id.as_ref() {
                     if let Some(entry) = self.scripts.scripts.iter_mut().find(|s| &s.id == id) {
                         entry.last_fetched = Some(now());
@@ -148,86 +126,60 @@ impl AppCore {
         }
     }
 
+    fn save_download(&mut self, entry: ScriptEntry, source: String) -> AppResult<bool> {
+        let mut updated = self.scripts.scripts.clone();
+        let new_key = match updated.iter_mut().find(|saved| saved.id == entry.id) {
+            Some(saved) => {
+                saved.store_download(&self.layout, source)?;
+                None
+            }
+            None => {
+                if updated.len() >= scripts::MAX_SCRIPTS {
+                    return Err(AppError::new(
+                        AppErrorKind::InvalidInput,
+                        STAGE,
+                        "脚本列表已满",
+                    ));
+                }
+                let mut entry = entry;
+                entry.store_download(&self.layout, source)?;
+                if let Err(e) = entry.store_url(&self.secrets) {
+                    self.remove_script_url(&entry.url_secret);
+                    scripts::prune_content(&self.layout, &self.scripts);
+                    return Err(e);
+                }
+                let key = entry.url_secret.clone();
+                updated.insert(0, entry);
+                Some(key)
+            }
+        };
+        let committed = self.commit_scripts(ScriptsFile { scripts: updated }, new_key.is_some());
+        scripts::prune_content(&self.layout, &self.scripts);
+        if !committed && let Some(key) = new_key {
+            self.remove_script_url(&key);
+        }
+        Ok(committed)
+    }
+
     /// Remove a script entry and its cached body, then recompose.
     pub(super) fn delete_script(&mut self, id: String) {
         let Some(pos) = self.scripts.scripts.iter().position(|s| s.id == id) else {
             return;
         };
         let mut remaining = self.scripts.scripts.clone();
-        remaining.remove(pos);
+        let removed = remaining.remove(pos);
         if !self.commit_scripts(ScriptsFile { scripts: remaining }, true) {
             return;
         }
         scripts::prune_content(&self.layout, &self.scripts);
         self.apply_saved_scripts("脚本已删除");
+        self.remove_script_url(&removed.url_secret);
     }
 
-    /// "查看最终规则": compose once and show the final `rules` list.
-    pub(super) fn view_final_rules(&mut self) {
-        let (Some(binary), Some(profile)) =
-            (self.binary.clone(), self.profiles.selected().cloned())
-        else {
-            self.view.notice = Some(Notice::error("尚未选择配置".into()));
-            return;
-        };
-        let Some(rev_id) = profile.active_revision.clone() else {
-            self.view.notice = Some(Notice::error("当前配置无活跃版本".into()));
-            return;
-        };
-        let checked = self.script_check(&profile.id);
-        let layout = self.layout.clone();
-        let scripts = self.scripts.scripts.clone();
-        let user = self.user_overlay();
-        let mixed_port = self.view.mixed_port;
-        let tun = self.view.tun_wanted;
-        let mode = self.settings.routing_mode;
-
-        self.spawn(async move {
-            use crate::app::pipeline;
-            use crate::app::runtime::{CORE_LOG_LEVEL, PLACEHOLDER_CONTROLLER, random_secret};
-            use crate::cores::mihomo::compose::ManagedOverlay;
-            use crate::subscriptions::revisions;
-
-            let result: AppResult<String> = async {
-                let raw = revisions::read_raw(&layout, &profile, &rev_id)?;
-                let scripted = pipeline::build_scripted(&layout, &scripts, &raw)?;
-                let secret = random_secret()?;
-                let overlay = ManagedOverlay {
-                    mixed_port,
-                    allow_lan: false,
-                    controller: PLACEHOLDER_CONTROLLER,
-                    secret: &secret,
-                    log_level: CORE_LOG_LEVEL,
-                    profile_id: &profile.id,
-                    mode,
-                    tun,
-                    user: &user,
-                };
-                let prepared =
-                    pipeline::prepare(&binary, &layout, &new_id(), &raw, &scripted, &overlay)
-                        .await?;
-                super::final_rules::format(&prepared.composed.yaml)
-            }
-            .await;
-            Internal::FinalRulesReady(checked, result)
-        });
-    }
-
-    pub(super) fn on_final_rules_ready(
-        &mut self,
-        checked: super::script_status::ScriptCheck,
-        result: AppResult<String>,
-    ) {
-        self.finish_script_check(&checked, result.as_ref().err());
-        match result {
-            Ok(text) => {
-                self.view.final_rules.revision += 1;
-                self.view.final_rules.text = text.into();
-                self.view_dirty = true;
-            }
-            Err(e) => {
-                self.view.notice = Some(error_notice(&e));
-            }
+    fn remove_script_url(&mut self, key: &str) {
+        if let Err(e) = self.secrets.delete(key) {
+            tracing::warn!(error = %e, "unused override-script URL credential not removed");
+            self.view.notice = Some(error_notice(&e.append("。未能清理脚本地址凭据。")));
         }
     }
 
@@ -269,48 +221,56 @@ impl AppCore {
             "正在校验并热重载"
         } else if self.running.is_some() {
             "当前配置已同步"
+        } else if self.check_saved_scripts_offline() {
+            "正在校验当前配置"
         } else {
-            "下次连接时生效"
+            "待校验"
         };
+        self.refresh_scripts_view();
         self.view.notice = Some(info_notice(format!("{action}，{tail}")));
     }
 
     /// Rebuild `ScriptsView` from `self.scripts` and push to `self.view`.
     pub(super) fn refresh_scripts_view(&mut self) {
         use super::state::ScriptRowState;
-        let scripts_key = scripts::execution_key(&self.scripts);
-        let running_key: Vec<_> = self
-            .running
+        let selected = self.profiles.selected();
+        let current = selected.map(|p| self.script_check(&p.id));
+        let (combination, error) = current
             .as_ref()
-            .map(|r| r.scripts_key.clone())
-            .unwrap_or_default();
+            .map_or(("待校验", None), |c| self.script_combination_status(c));
+        let status = selected.map_or_else(
+            || "尚未选择配置，待校验".to_owned(),
+            |p| {
+                let mut text = format!("{} · {combination}", p.name);
+                if let Some(error) = error {
+                    text.push_str(&format!(" · {}", error.user_message()));
+                }
+                text
+            },
+        );
         let rows: Vec<ScriptRowState> = self
             .scripts
             .scripts
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let applied = running_key
-                    .iter()
-                    .any(|(id, sha)| id == &s.id && s.content_sha256.as_ref() == Some(sha));
                 let status = if !s.enabled {
                     "已停用".into()
                 } else if self.scripts_fetching.contains(&s.id) {
                     "正在刷新…".into()
                 } else if let Some(err) = &s.last_error {
                     format!("失败：{err}")
-                } else if let Some(err) = self.script_runtime_error(&s.id, &scripts_key) {
-                    err
-                } else if applied {
-                    "已应用".into()
+                } else if let Some(err) = error.filter(|err| err.script_id.as_ref() == Some(&s.id))
+                {
+                    format!("失败：{}", err.user_message())
                 } else if s.content_sha256.is_some() {
-                    "已缓存，待应用".into()
+                    combination.into()
                 } else {
                     "未下载".into()
                 };
-                let status_level = if status.starts_with("失败") {
+                let status_level = if status.starts_with("失败") || status == "校验失败" {
                     2
-                } else if status == "已应用" {
+                } else if status == "已应用" || status == "已校验，待连接" {
                     1
                 } else {
                     0
@@ -319,7 +279,7 @@ impl AppCore {
                     id: s.id.clone(),
                     priority: (i + 1) as i32,
                     name: s.name.clone(),
-                    url_host: url_host(&s.url),
+                    url_host: s.host.clone(),
                     enabled: s.enabled,
                     status,
                     status_level,
@@ -329,6 +289,7 @@ impl AppCore {
             .collect();
         self.view.scripts = super::state::ScriptsView {
             rows,
+            status,
             revision: self.scripts_revision,
             ..Default::default()
         };
@@ -336,25 +297,30 @@ impl AppCore {
     }
 
     fn merge_ui_entries(&self, revision: i32, ui: Vec<ScriptUiEntry>) -> Option<ScriptsFile> {
-        let saved = &self.scripts.scripts;
-        if revision == 0 || revision != self.scripts_revision || ui.len() != saved.len() {
+        if revision <= 0 || revision > self.scripts_revision {
             return None;
         }
-        let mut remaining: std::collections::HashMap<_, _> =
-            saved.iter().map(|s| (s.id.as_str(), s)).collect();
-        let mut scripts = Vec::with_capacity(ui.len());
-        for draft in ui {
-            let mut entry = remaining.remove(draft.id.as_str())?.clone();
-            entry.name = draft.name;
-            entry.enabled = draft.enabled;
-            scripts.push(entry);
+        let mut scripts = self.scripts.scripts.clone();
+        let ids: std::collections::HashSet<_> = ui.iter().map(|e| e.id.as_str()).collect();
+        if ids.len() != ui.len()
+            || (revision == self.scripts_revision
+                && (ids.len() != scripts.len()
+                    || scripts.iter().any(|s| !ids.contains(s.id.as_str()))))
+        {
+            return None;
         }
+        scripts::apply_draft(
+            &mut scripts,
+            &ui,
+            |s| &s.id,
+            |s, enabled| s.enabled = enabled,
+        );
         Some(ScriptsFile { scripts })
     }
 
     /// Add a new script: download → validate → write content → insert at the
     /// top of the list (enabled).  On success, auto-apply when connected.
-    pub(super) fn add_script(&mut self, name: String, url: String, interval_hours: u32) {
+    pub(super) fn add_script(&mut self, name: String, url: SecretString, interval_hours: u32) {
         if self.scripts_revision == 0 {
             self.view.notice = Some(Notice::error("脚本列表未能加载，请先恢复索引文件".into()));
             return;
@@ -374,7 +340,14 @@ impl AppCore {
             return;
         }
         let interval_hours = interval_hours.min(super::settings::MAX_INTERVAL_HOURS);
-        let entry = ScriptEntry::new(name.clone(), url, interval_hours);
+        let url = match crate::net::parse_url(url.expose()) {
+            Ok(url) => url,
+            Err(e) => {
+                self.view.notice = Some(error_notice(&e));
+                return;
+            }
+        };
+        let entry = ScriptEntry::new(name.clone(), &url, interval_hours);
         let egress = self.settings.provider_egress;
         let core_port = self.running.as_ref().map(|r| r.mixed_port);
         let permits = self.fetch_permits.clone();
@@ -382,7 +355,7 @@ impl AppCore {
         self.refresh_scripts_view();
         self.spawn(async move {
             let _permit = permits.acquire_owned().await;
-            let result = download_script(&entry, egress, core_port)
+            let result = download_script(url, &name, egress, core_port)
                 .await
                 .map(|content| (entry, content));
             Internal::ScriptDownloaded {
@@ -399,22 +372,12 @@ impl AppCore {
 // ---------------------------------------------------------------------------
 
 async fn download_script(
-    entry: &ScriptEntry,
+    url: Url,
+    name: &str,
     egress: EgressPolicy,
     core_port: Option<u16>,
 ) -> AppResult<String> {
-    let desc = Descriptor {
-        url: Url::parse(&entry.url).map_err(|e| {
-            AppError::new(
-                AppErrorKind::InvalidUrl,
-                STAGE,
-                format!("脚本地址无效：{e}"),
-            )
-        })?,
-        user_agent: DEFAULT_SUBSCRIPTION_UA.to_owned(),
-        follow_redirects: true,
-        format: crate::domain::model::DownloadFormat::Auto,
-    };
+    let desc = Descriptor::plain(url, DEFAULT_SUBSCRIPTION_UA.to_owned());
     let downloaded = download(&desc, egress, core_port).await?;
     let content = String::from_utf8(downloaded.raw).map_err(|_| {
         AppError::new(
@@ -432,7 +395,7 @@ async fn download_script(
     }
     // Basic syntax check: evaluate in a throwaway context to confirm `main`
     // is defined.  Detailed validation happens at compose time.
-    validate_script_source(&content, &entry.name)?;
+    validate_script_source(&content, name)?;
     Ok(content)
 }
 
@@ -450,11 +413,4 @@ fn validate_script_source(source: &str, name: &str) -> AppResult<()> {
         ),
         Err(_) => Ok(()),
     }
-}
-
-fn url_host(url: &str) -> String {
-    Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_default()
 }

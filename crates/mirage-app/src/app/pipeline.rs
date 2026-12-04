@@ -8,7 +8,7 @@ use crate::cores::mihomo::compose::{
 use crate::domain::error::AppResult;
 use crate::domain::model::{
     ConfigFormat, ConfigRevision, DownloadFormat, EgressPolicy, Profile, ProfileId, RevisionId,
-    Validity, new_id, now,
+    RoutingMode, Validity, new_id, now,
 };
 use crate::overrides::scripts::ScriptEntry;
 use crate::storage::layout::Layout;
@@ -21,6 +21,7 @@ pub struct Prepared {
     pub format: ConfigFormat,
     pub composed: Composed,
     pub report: CheckReport,
+    pub scripts_key: Vec<(String, String)>,
 }
 
 /// detect → compose → `mihomo -t`. Nothing is written outside `check/`.
@@ -43,6 +44,7 @@ pub async fn prepare(
         format: detected.format,
         composed,
         report,
+        scripts_key: scripted.executed.clone(),
     })
 }
 
@@ -53,6 +55,9 @@ pub struct OverlayCheck {
     pub profile: Profile,
     pub revision: RevisionId,
     pub mixed_port: u16,
+    pub allow_lan: bool,
+    pub mode: Option<RoutingMode>,
+    pub controller: Option<(std::net::SocketAddr, String)>,
     pub tun: bool,
     pub user: UserOverlay,
     /// Current global script list (enabled scripts are part of the composition).
@@ -60,20 +65,20 @@ pub struct OverlayCheck {
 }
 
 /// Iteration 2 §1.3 step 2: compose the active revision with the new
-/// overlay and run `mihomo -t`, with a throw-away controller.
-/// Returns the user overlay's notes (skipped rules etc.).
-pub async fn check_overlay(req: OverlayCheck) -> AppResult<Vec<String>> {
+/// overlay and return the exact configuration accepted by `mihomo -t`.
+pub async fn check_overlay(req: &OverlayCheck) -> AppResult<Prepared> {
     let raw = revisions::read_raw(&req.layout, &req.profile, &req.revision)?;
     let scripted = build_scripted(&req.layout, &req.scripts, &raw)?;
-    let secret = super::runtime::random_secret()?;
+    let placeholder = (super::runtime::PLACEHOLDER_CONTROLLER, String::new());
+    let (controller, secret) = req.controller.as_ref().unwrap_or(&placeholder);
     let overlay = ManagedOverlay {
         mixed_port: req.mixed_port,
-        allow_lan: false,
-        controller: super::runtime::PLACEHOLDER_CONTROLLER,
-        secret: &secret,
+        allow_lan: req.allow_lan,
+        controller: *controller,
+        secret,
         log_level: super::runtime::CORE_LOG_LEVEL,
         profile_id: &req.profile.id,
-        mode: None,
+        mode: req.mode,
         tun: req.tun,
         user: &req.user,
     };
@@ -86,7 +91,6 @@ pub async fn check_overlay(req: OverlayCheck) -> AppResult<Vec<String>> {
         &overlay,
     )
     .await
-    .map(|p| p.composed.user_notes)
 }
 
 pub struct ImportOutcome {

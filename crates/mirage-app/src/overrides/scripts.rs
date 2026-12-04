@@ -6,7 +6,9 @@
 //! for forward-compat, file absent → empty list.
 
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
-use crate::domain::model::{Timestamp, new_id, now};
+use crate::domain::model::{SecretRef, Timestamp, new_id, now};
+use crate::domain::redact::{SecretString, redact_log};
+use crate::platform::windows::secret::SecretStore;
 use crate::storage::{atomic, layout::Layout, meta};
 use crate::subscriptions::revisions::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -29,8 +31,13 @@ pub type ScriptId = String;
 pub struct ScriptEntry {
     pub id: ScriptId,
     pub name: String,
-    /// Plain HTTPS URL.  No credential in v1; v2 may add a SecretRef.
-    pub url: String,
+    #[serde(default)]
+    pub url_secret: SecretRef,
+    #[serde(default)]
+    pub host: String,
+    /// Present only on new entries and while migrating the legacy index.
+    #[serde(default, rename = "url", skip_serializing)]
+    pending_url: Option<SecretString>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Refresh interval in hours; 0 = manual only.
@@ -67,11 +74,14 @@ impl ScriptEntry {
     }
 
     /// Create a new entry that will be inserted at the top of the list.
-    pub fn new(name: String, url: String, interval_hours: u32) -> Self {
+    pub fn new(name: String, url: &reqwest::Url, interval_hours: u32) -> Self {
+        let id = new_id();
         Self {
-            id: new_id(),
+            url_secret: script_url_key(&id),
+            id,
             name,
-            url,
+            host: url.host_str().unwrap_or_default().into(),
+            pending_url: Some(SecretString::new(url.as_str())),
             enabled: true,
             interval_hours,
             last_fetched: None,
@@ -79,6 +89,21 @@ impl ScriptEntry {
             source: None,
             last_error: None,
         }
+    }
+
+    /// Keep the plaintext available until the credential can be read back.
+    pub fn store_url(&mut self, secrets: &SecretStore) -> AppResult<()> {
+        let Some(url) = &self.pending_url else {
+            return Ok(());
+        };
+        let bytes = url.expose().as_bytes();
+        secrets.put(&self.url_secret, bytes)?;
+        let stored = secrets.get(&self.url_secret)?;
+        if stored.as_ref().map(|value| value.as_slice()) != Some(bytes) {
+            return Err(AppError::storage(STAGE, "脚本地址凭据回读失败"));
+        }
+        self.pending_url = None;
+        Ok(())
     }
 
     pub fn store_download(&mut self, layout: &Layout, text: String) -> AppResult<()> {
@@ -138,7 +163,25 @@ pub struct ScriptsFile {
 /// (old installs without the feature — zero migration required).
 pub fn load(layout: &Layout) -> AppResult<ScriptsFile> {
     let mut file: ScriptsFile = meta::load(&layout.scripts_file(), STAGE)?;
+    let mut ids = HashSet::new();
     for entry in &mut file.scripts {
+        let id = Uuid::parse_str(&entry.id).map_err(|e| AppError::storage(STAGE, e))?;
+        if !ids.insert(id) {
+            return Err(AppError::storage(STAGE, "脚本 ID 重复"));
+        }
+        let key = script_url_key(&entry.id);
+        if let Some(url) = &entry.pending_url {
+            let parsed = reqwest::Url::parse(url.expose())
+                .map_err(|_| AppError::storage(STAGE, "旧脚本地址无效"))?;
+            entry.host = parsed.host_str().unwrap_or_default().into();
+            entry.url_secret = key;
+            entry.last_error = entry
+                .last_error
+                .take()
+                .map(|message| redact_log(&message).into_owned());
+        } else if entry.url_secret != key {
+            return Err(AppError::storage(STAGE, "脚本地址凭据引用无效"));
+        }
         match entry.read_content(layout) {
             Ok((source, _)) => entry.source = Some(source),
             Err(error) => entry.last_error = Some(error.user_message()),
@@ -148,8 +191,30 @@ pub fn load(layout: &Layout) -> AppResult<ScriptsFile> {
     Ok(file)
 }
 
+fn script_url_key(id: &str) -> SecretRef {
+    format!("script/{id}/url")
+}
+
+/// Publish the migrated index only after every legacy URL is retrievable.
+pub fn migrate_urls(
+    layout: &Layout,
+    file: &mut ScriptsFile,
+    secrets: &SecretStore,
+) -> AppResult<()> {
+    if file.scripts.iter().any(|entry| entry.pending_url.is_some()) {
+        for entry in &mut file.scripts {
+            entry.store_url(secrets)?;
+        }
+        save(layout, file)?;
+    }
+    Ok(())
+}
+
 /// Write the script list atomically.
 pub fn save(layout: &Layout, file: &ScriptsFile) -> AppResult<()> {
+    if file.scripts.iter().any(|entry| entry.pending_url.is_some()) {
+        return Err(AppError::storage(STAGE, "脚本地址尚未存入凭据库"));
+    }
     meta::save(&layout.scripts_file(), file, STAGE)
 }
 
@@ -216,15 +281,31 @@ fn is_body_file(path: &Path) -> bool {
     Uuid::parse_str(id).is_ok() && sha.is_none_or(valid_sha)
 }
 
-/// UI draft entry for `SaveScripts` — the full ordered list as the user
-/// arranged it. Only id/name/enabled/order matter: the URL, interval and download state
-/// live in the store and are looked up by id.  New scripts enter through
-/// `Command::AddScript` (download-first), never through this path.
+/// The script editor owns only the switches and relative order of visible IDs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptUiEntry {
     pub id: ScriptId,
-    pub name: String,
     pub enabled: bool,
+}
+
+/// New downloads stay at the top, and deleted IDs never re-enter the list.
+pub fn apply_draft<T>(
+    rows: &mut [T],
+    draft: &[ScriptUiEntry],
+    id: impl Fn(&T) -> &str,
+    set_enabled: impl Fn(&mut T, bool),
+) {
+    let positions: std::collections::HashMap<_, _> = draft
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| (entry.id.as_str(), (i, entry.enabled)))
+        .collect();
+    rows.sort_by_key(|row| positions.get(id(row)).map(|(position, _)| *position));
+    for row in rows {
+        if let Some(&(_, enabled)) = positions.get(id(row)) {
+            set_enabled(row, enabled);
+        }
+    }
 }
 
 /// Build the execution-order script list for a `ScriptsFile`'s enabled entries.

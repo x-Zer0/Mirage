@@ -350,8 +350,9 @@ component HostsTab inherits VerticalLayout {
 // script list shared across all subscriptions.
 component ScriptsTab inherits VerticalLayout {
     in property <[ScriptRow]> rows;
+    in property <string> status;
     in property <bool> saving;
-    // Bumped from outside when the saved list changes; resets the draft.
+    // Zero until the script index is writable.
     in property <int> revision;
     callback add-script();
     callback toggle-script(string, bool);
@@ -395,6 +396,14 @@ component ScriptsTab inherits VerticalLayout {
         wrap: word-wrap;
         vertical-stretch: 0;
     }
+    if root.revision > 0: Text {
+        text: root.status;
+        color: Theme.text;
+        wrap: word-wrap;
+        vertical-stretch: 0;
+        max-height: 48px;
+        overflow: elide;
+    }
     if root.rows.length == 0: Text {
         text: root.revision == 0 ? "脚本列表尚未加载" : "暂无覆写脚本。点击右上角“添加脚本”输入名称和脚本地址。";
         color: Theme.text-muted;
@@ -420,6 +429,7 @@ component ScriptsTab inherits VerticalLayout {
                 }
                 CheckBox {
                     checked: row.enabled;
+                    enabled: root.revision > 0;
                     width: 24px;
                     horizontal-stretch: 0;
                     toggled => { root.toggle-script(row.id, self.checked); }
@@ -453,28 +463,28 @@ component ScriptsTab inherits VerticalLayout {
                     y: 10px;
                     icon: @image-url("../../assets/icons/lucide/arrow-up.svg");
                     label: "上移";
-                    enabled: i > 0 && !root.saving;
+                    enabled: root.revision > 0 && i > 0 && !root.saving;
                     clicked => { root.move-script(row.id, -1); }
                 }
                 IconButton {
                     y: 10px;
                     icon: @image-url("../../assets/icons/lucide/arrow-down.svg");
                     label: "下移";
-                    enabled: i < root.rows.length - 1 && !root.saving;
+                    enabled: root.revision > 0 && i < root.rows.length - 1 && !root.saving;
                     clicked => { root.move-script(row.id, 1); }
                 }
                 IconButton {
                     y: 10px;
                     icon: @image-url("../../assets/icons/lucide/refresh-cw.svg");
                     label: "刷新";
-                    enabled: !row.fetching && !root.saving;
+                    enabled: root.revision > 0 && !row.fetching && !root.saving;
                     clicked => { root.refresh-script(row.id); }
                 }
                 IconButton {
                     y: 10px;
                     icon: @image-url("../../assets/icons/lucide/trash-2.svg");
                     label: "删除";
-                    enabled: !root.saving;
+                    enabled: root.revision > 0 && !root.saving;
                     clicked => { root.delete-script(row.id); }
                 }
             }
@@ -537,6 +547,7 @@ export component RulesPage inherits VerticalLayout {
     // --- Override-script tab ---
     in property <[ScriptRow]> script-rows;
     in property <bool> scripts-saving;
+    in property <string> scripts-status;
     in property <int> scripts-revision;
     callback add-script();
     callback toggle-script(string, bool);
@@ -594,6 +605,7 @@ export component RulesPage inherits VerticalLayout {
         vertical-stretch: 1;
         rows: root.script-rows;
         saving: root.scripts-saving;
+        status: root.scripts-status;
         revision: root.scripts-revision;
         add-script => { root.add-script(); }
         toggle-script(id, on) => { root.toggle-script(id, on); }

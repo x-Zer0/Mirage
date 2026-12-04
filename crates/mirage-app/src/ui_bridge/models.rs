@@ -276,9 +276,10 @@ fn apply_scripts(
     prev: Option<&crate::app::state::ScriptsView>,
 ) {
     w.set_scripts_saving(s.saving);
+    w.set_scripts_status(s.status.as_str().into());
     w.set_scripts_revision(s.revision);
-    if prev.is_none_or(|p| p.revision != s.revision) {
-        super::scripts_editor::reset(w, &s.rows);
+    if prev.is_none_or(|p| p.revision != s.revision || p.rows.len() != s.rows.len()) {
+        super::scripts_editor::reconcile(&s.rows);
     } else {
         super::scripts_editor::sync_status(&s.rows);
     }

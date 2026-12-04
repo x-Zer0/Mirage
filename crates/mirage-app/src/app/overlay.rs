@@ -1,6 +1,7 @@
 //! User overlay (iteration 2 §1): settings layered over the policy output,
 //! hot-applied to the running core when they change.
 use super::runtime::{self, OverlayOutcome};
+use super::script_status::ScriptCheck;
 use super::state::{Notice, RuntimeStatus};
 use super::{AppCore, Internal, info_notice};
 use crate::cores::mihomo::compose::UserOverlay;
@@ -56,21 +57,16 @@ impl AppCore {
         let Some(req) = self.reload_request(&profile_id, rev) else {
             return false;
         };
-        let Some(running) = self.running.as_mut() else {
-            return false;
-        };
-        let previous = std::mem::replace(&mut running.user, req.user.clone());
-        let previous_scripts_key =
-            std::mem::replace(&mut running.scripts_key, wanted_scripts_key.clone());
-        let attempted = req.user.clone();
+        let previous = running.user.clone();
+        let previous_scripts_key = running.scripts_key.clone();
+        let attempted = self.reload_script_check(&req);
         // The rules page already ran `-t` on exactly this overlay + scripts (§1.3).
-        let checked = self.checked_overlay.take().is_some_and(|c| {
-            c.profile_id == profile_id
-                && c.revision == req.candidate
-                && c.tun == req.tun
-                && c.user == attempted
-                && c.scripts_key == wanted_scripts_key
-        });
+        let checked = self
+            .checked_overlay
+            .take()
+            .and_then(|(generation, c, composed)| {
+                (generation == self.generation && c == attempted).then_some(composed)
+            });
         let generation = self.generation;
         self.reset_delay_tests();
         self.suspend_connection_stream();
@@ -81,7 +77,6 @@ impl AppCore {
                 generation,
                 attempted,
                 previous,
-                attempted_scripts_key: wanted_scripts_key,
                 previous_scripts_key,
                 outcome: runtime::reapply(req, checked).await,
             }
@@ -92,9 +87,8 @@ impl AppCore {
     pub(super) fn on_overlay_applied(
         &mut self,
         generation: u64,
-        attempted: UserOverlay,
+        attempted: ScriptCheck,
         previous: UserOverlay,
-        attempted_scripts_key: Vec<(String, String)>,
         previous_scripts_key: Vec<(String, String)>,
         outcome: OverlayOutcome,
     ) {
@@ -105,73 +99,53 @@ impl AppCore {
         if self.view.runtime == RuntimeStatus::Reloading {
             self.view.runtime = RuntimeStatus::Running;
         }
-        let profile_id = self.running.as_ref().map(|r| r.profile_id.clone());
-        let name = profile_id
-            .as_deref()
-            .map(|id| self.profile_log_name(id))
-            .unwrap_or_default();
+        let name = self.profile_log_name(&attempted.profile_id);
         // Named after what changed, so a rules page save is not reported as settings.
-        let scripts_changed = attempted_scripts_key != previous_scripts_key;
-        let label = changed_label(&attempted, &previous, scripts_changed);
+        let scripts_changed = attempted.scripts_key != previous_scripts_key;
+        let label = changed_label(&attempted.user, &previous, scripts_changed);
         let (reason, restart) = match outcome {
             OverlayOutcome::Applied => {
-                self.finish_applied_overlay(profile_id.as_deref(), &name, &label, &attempted);
+                self.finish_applied_overlay(&name, &label, &attempted);
                 return;
             }
-            OverlayOutcome::Rejected(error) => (
-                self.overlay_rejection_reason(
-                    profile_id.as_deref(),
-                    &attempted_scripts_key,
-                    &error,
-                ),
-                false,
-            ),
+            OverlayOutcome::Rejected(error) => {
+                self.record_running_script_error(&attempted, error.clone());
+                self.finish_script_check(&attempted, Some(&error));
+                (Self::overlay_rejection_reason(&error), false)
+            }
             OverlayOutcome::RolledBack(reason) => (format!("热重载失败：{reason}"), false),
             OverlayOutcome::NeedsRestart(reason) => (format!("热重载失败：{reason}"), true),
         };
         let restored = self.restore_failed_overlay(
-            attempted,
+            attempted.user,
             previous,
-            attempted_scripts_key,
+            attempted.scripts_key,
             previous_scripts_key,
         );
         self.report_overlay_failure(&name, &label, &reason, restored, restart);
     }
 
-    fn finish_applied_overlay(
-        &mut self,
-        profile_id: Option<&str>,
-        name: &str,
-        label: &str,
-        attempted: &UserOverlay,
-    ) {
+    fn finish_applied_overlay(&mut self, name: &str, label: &str, attempted: &ScriptCheck) {
         tracing::info!("overlay reload applied");
-        if let Some(id) = profile_id {
-            self.clear_script_errors(id);
+        if let Some(running) = self.running.as_mut() {
+            running.user.clone_from(&attempted.user);
+            running.scripts_key.clone_from(&attempted.scripts_key);
         }
+        self.running_script_error = None;
+        self.finish_script_check(attempted, None);
         self.record_operation(
             &format!("应用{label}"),
             name,
             "手动",
             "成功",
-            &format!("已热重载 · {}", attempted.describe()),
+            &format!("已热重载 · {}", attempted.user.describe()),
         );
         self.failed_overlay = None;
         self.view.notice = Some(info_notice(format!("{label}已热重载生效")));
         self.finish_overlay_reload();
     }
 
-    fn overlay_rejection_reason(
-        &mut self,
-        profile_id: Option<&str>,
-        attempted_scripts_key: &[(String, String)],
-        error: &AppError,
-    ) -> String {
-        if scripts::execution_key(&self.scripts) == attempted_scripts_key
-            && let Some(id) = profile_id
-        {
-            self.record_script_error(id, error);
-        }
+    fn overlay_rejection_reason(error: &AppError) -> String {
         let stage = match error.kind {
             AppErrorKind::ScriptFailed => "脚本合成失败",
             AppErrorKind::ConfigCheckFailed => "内核校验未通过",
@@ -187,10 +161,6 @@ impl AppCore {
         attempted_scripts_key: Vec<(String, String)>,
         previous_scripts_key: Vec<(String, String)>,
     ) -> bool {
-        if let Some(running) = self.running.as_mut() {
-            running.user = previous.clone();
-            running.scripts_key = previous_scripts_key.clone();
-        }
         self.restore_overlay_settings(&attempted, &previous);
         let restored = self.user_overlay() == previous
             && scripts::execution_key(&self.scripts) == previous_scripts_key;

@@ -6,7 +6,8 @@
 
 use super::{Command, MainWindow, ScriptRow, send};
 use crate::app::state::ScriptRowState;
-use crate::overrides::scripts::ScriptUiEntry;
+use crate::domain::redact::SecretString;
+use crate::overrides::scripts::{ScriptUiEntry, apply_draft};
 use slint::{Model, ModelRc, VecModel};
 use std::rc::Rc;
 use tokio::sync::mpsc;
@@ -62,7 +63,7 @@ pub fn wire(window: &MainWindow, commands: &mpsc::Sender<Command>) {
             &c,
             Command::AddScript {
                 name: name.to_string(),
-                url: url.to_string(),
+                url: SecretString::new(url.as_str()),
                 interval_hours: u32::try_from(interval_hours).unwrap_or(0),
             },
         );
@@ -95,25 +96,33 @@ fn move_row(id: &str, delta: i32) {
     });
 }
 
-/// Replace the working model from the saved state pushed by models.rs.
-/// Called whenever the saved script list changes (revision bump).
-pub fn reset(w: &MainWindow, rows: &[ScriptRowState]) {
+/// Rebase edits made before an add, delete or save acknowledgement arrived.
+pub fn reconcile(rows: &[ScriptRowState]) {
+    let draft = collect_entries();
     ROWS.with(|model| {
-        model.set_vec(
-            rows.iter()
-                .map(|s| ScriptRow {
-                    id: s.id.as_str().into(),
-                    priority: s.priority,
-                    enabled: s.enabled,
-                    name: s.name.as_str().into(),
-                    url_host: s.url_host.as_str().into(),
-                    status: s.status.as_str().into(),
-                    status_level: s.status_level,
-                    fetching: s.fetching,
-                })
-                .collect::<Vec<_>>(),
+        let mut updated: Vec<_> = rows
+            .iter()
+            .map(|s| ScriptRow {
+                id: s.id.as_str().into(),
+                priority: s.priority,
+                enabled: s.enabled,
+                name: s.name.as_str().into(),
+                url_host: s.url_host.as_str().into(),
+                status: s.status.as_str().into(),
+                status_level: s.status_level,
+                fetching: s.fetching,
+            })
+            .collect();
+        apply_draft(
+            &mut updated,
+            &draft,
+            |row| row.id.as_str(),
+            |row, enabled| row.enabled = enabled,
         );
-        w.set_script_rows(ModelRc::from(model.clone()));
+        for (i, row) in updated.iter_mut().enumerate() {
+            row.priority = (i + 1) as i32;
+        }
+        model.set_vec(updated);
     });
 }
 
@@ -141,15 +150,11 @@ pub fn sync_status(rows: &[ScriptRowState]) {
 }
 
 /// Collect the current working copy as a `Vec<ScriptUiEntry>` for saving.
-/// Only id/name/enabled/order are collected: the URL, interval and download state
-/// live in the store and are looked up by id during the merge.
 fn collect_entries() -> Vec<ScriptUiEntry> {
     ROWS.with(|rows| {
-        (0..rows.row_count())
-            .filter_map(|i| rows.row_data(i))
+        rows.iter()
             .map(|r| ScriptUiEntry {
                 id: r.id.to_string(),
-                name: r.name.to_string(),
                 enabled: r.enabled,
             })
             .collect()

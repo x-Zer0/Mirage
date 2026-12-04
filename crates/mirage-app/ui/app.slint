@@ -159,6 +159,7 @@ export component MainWindow inherits Window {
     // Script override properties and callbacks.
     in property <[ScriptRow]> script-rows;
     in property <bool> scripts-saving;
+    in property <string> scripts-status;
     in property <int> scripts-revision;
     callback add-script();
     callback save-scripts(int);        // Revision of the displayed draft list
@@ -421,6 +422,7 @@ export component MainWindow inherits Window {
                 save-rules(enabled, yaml-mode, text) => { root.save-rules(enabled, yaml-mode, text); }
                 script-rows: root.script-rows;
                 scripts-saving: root.scripts-saving;
+                scripts-status: root.scripts-status;
                 scripts-revision: root.scripts-revision;
                 save-scripts => { root.save-scripts(root.scripts-revision); }
                 refresh-script(id) => { root.refresh-script(id); }

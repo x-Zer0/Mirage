@@ -1,11 +1,11 @@
 //! Revision commits, serialized hot reload and last-good rollback.
 use super::runtime::ReloadOutcome;
+use super::script_status::ScriptCheck;
 use super::state::{Notice, RuntimeStatus};
 use super::{AppCore, Internal, info_notice, runtime, updates::profile_time};
 use crate::cores::mihomo::compose::UserOverlay;
 use crate::domain::error::AppError;
 use crate::domain::model::{FetchRecord, ProfileId, RevisionId, Validity, now};
-use crate::overrides::scripts;
 use crate::subscriptions::revisions;
 
 impl AppCore {
@@ -77,7 +77,7 @@ impl AppCore {
             return;
         };
         let generation = self.generation;
-        let attempted_scripts_key = scripts::execution_key(&self.scripts);
+        let checked = self.reload_script_check(&req);
         let profile_id = profile_id.clone();
         let Some(operation_id) = self.update_operations.get(&profile_id).cloned() else {
             return;
@@ -93,7 +93,7 @@ impl AppCore {
                 operation_id,
                 profile_id,
                 revision: candidate,
-                attempted_scripts_key,
+                checked,
                 outcome,
             }
         });
@@ -105,7 +105,7 @@ impl AppCore {
         operation_id: String,
         profile_id: ProfileId,
         revision: RevisionId,
-        attempted_scripts_key: Vec<(String, String)>,
+        checked: ScriptCheck,
         outcome: ReloadOutcome,
     ) {
         if self.update_operations.get(&profile_id) != Some(&operation_id) {
@@ -131,18 +131,12 @@ impl AppCore {
                     &revision,
                     &name,
                     user,
-                    attempted_scripts_key,
+                    checked,
                     skipped_overlay,
                 );
             }
             ReloadOutcome::Rejected(error) => {
-                self.reject_reloaded_revision(
-                    &profile_id,
-                    &revision,
-                    &name,
-                    &attempted_scripts_key,
-                    &error,
-                );
+                self.reject_reloaded_revision(&profile_id, &revision, &name, &checked, &error);
             }
             ReloadOutcome::RolledBack(reason) => {
                 self.finish_update_log(
@@ -150,7 +144,7 @@ impl AppCore {
                     "失败",
                     &format!("新配置应用失败: {reason}; 已回退到原版本"),
                 );
-                if attempted_scripts_key.is_empty() {
+                if checked.scripts_key.is_empty() {
                     self.mark_invalid(&profile_id, &revision, &reason);
                 }
                 self.view.notice = Some(Notice::error(format!(
@@ -163,7 +157,7 @@ impl AppCore {
                     "失败",
                     &format!("新配置应用失败: {reason}; 正在使用原版本重启"),
                 );
-                if attempted_scripts_key.is_empty() {
+                if checked.scripts_key.is_empty() {
                     self.mark_invalid(&profile_id, &revision, &reason);
                 }
                 self.view.notice = Some(Notice::error(format!(
@@ -190,22 +184,25 @@ impl AppCore {
         revision: &RevisionId,
         name: &str,
         user: UserOverlay,
-        scripts_key: Vec<(String, String)>,
+        mut checked: ScriptCheck,
         without_overlay: Option<String>,
     ) {
         if let Some(running) = self.running.as_mut() {
-            running.scripts_key = scripts_key.clone();
+            running.revision.clone_from(revision);
+            running.scripts_key.clone_from(&checked.scripts_key);
             if without_overlay.is_some() {
                 running.user = UserOverlay::default();
-                self.failed_overlay = Some((user, scripts_key));
+                self.failed_overlay = Some((user, checked.scripts_key.clone()));
             } else {
                 running.user = user;
                 self.failed_overlay = None;
             }
         }
-        self.clear_script_errors(profile_id);
         let saved = self.mark_good(profile_id, revision);
+        self.running_script_error = None;
+        checked.revision = Some(revision.clone());
         let Some(reason) = without_overlay else {
+            self.finish_script_check(&checked, None);
             tracing::info!(profile = %profile_id, "hot reload applied");
             self.complete_revision_log(profile_id, revision, saved, "新配置已应用");
             self.view.notice = Some(info_notice(format!(
@@ -230,12 +227,15 @@ impl AppCore {
         profile_id: &str,
         revision: &str,
         name: &str,
-        attempted_scripts_key: &[(String, String)],
+        checked: &ScriptCheck,
         error: &AppError,
     ) {
-        if scripts::execution_key(&self.scripts) == attempted_scripts_key {
-            self.record_script_candidate_error(profile_id, revision, error);
-        }
+        self.record_running_script_error(
+            checked,
+            error
+                .clone()
+                .append(&format!("（候选版本 {revision} 未应用）")),
+        );
         let reason = error.user_message();
         let text = format!("候选版本 {revision} 未应用，仍运行上一次成功的配置：{reason}");
         self.finish_update_log(profile_id, "失败", &text);

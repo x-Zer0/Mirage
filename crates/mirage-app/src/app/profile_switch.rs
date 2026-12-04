@@ -1,36 +1,28 @@
-//! Check the complete target configuration before committing a profile switch.
+//! Validate and start a switch target before saving it as the selected profile.
+use super::runtime::{self, PreparedStart, Running};
+use super::script_status::ScriptCheck;
 use super::state::{Notice, RuntimeStatus, stage_label};
-use super::{AppCore, Internal, error_notice, info_notice, pipeline, runtime};
-use crate::cores::mihomo::binary::CoreBinary;
-use crate::cores::mihomo::compose::{ManagedOverlay, UserOverlay};
+use super::{AppCore, Internal, info_notice};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
-use crate::domain::model::{Profile, ProfileId, RevisionId, RoutingMode, new_id};
-use crate::overrides::scripts::{self, ScriptEntry};
-use crate::storage::layout::Layout;
-use crate::subscriptions::revisions;
+use crate::domain::model::ProfileId;
 
 const STAGE: &str = "app.profile_switch";
 
-#[derive(Clone, PartialEq, Eq)]
-struct SwitchInputs {
-    profile_id: ProfileId,
-    revision: RevisionId,
-    selected: Option<ProfileId>,
-    generation: u64,
-    scripts_key: Vec<(String, String)>,
-    user: UserOverlay,
-    mode: Option<RoutingMode>,
-    tun: bool,
-    mixed_port: u16,
-    allow_lan: bool,
-}
-
-#[derive(Clone)]
 pub(super) struct PendingSwitch {
     token: u64,
-    inputs: SwitchInputs,
-    ready: bool,
+    selected: Option<ProfileId>,
+    generation: u64,
+    checked: ScriptCheck,
+    prepared: Option<PreparedStart>,
     connect_after: bool,
+}
+
+pub(super) struct SwitchStarted {
+    token: u64,
+    generation: u64,
+    checked: ScriptCheck,
+    result: AppResult<Running>,
+    previous: Option<PreparedStart>,
 }
 
 impl AppCore {
@@ -46,69 +38,75 @@ impl AppCore {
     fn begin_profile_switch(&mut self, id: &str, connect_after: bool) {
         self.profile_switch_request += 1;
         self.profile_switch = None;
-        if self.profiles.selected_id().map(String::as_str) == Some(id) {
+        if self.profiles.selected_id().is_some_and(|p| p == id) {
             return;
         }
-        let Some(inputs) = self.profile_switch_inputs(id) else {
-            let error = AppError::new(AppErrorKind::NotAConfig, STAGE, "目标配置没有可用版本");
-            self.reject_profile_switch(id, error);
+        if self.require_binary().is_none() {
+            return;
+        }
+        let Some(req) = self
+            .profiles
+            .get(id)
+            .and_then(|profile| self.profile_check(profile, self.user_overlay()))
+        else {
+            self.reject_profile_switch(
+                id,
+                &AppError::new(AppErrorKind::NotAConfig, STAGE, "目标配置没有可用版本"),
+            );
             return;
         };
-        let Some(binary) = self.require_binary() else {
-            return;
-        };
-        let Some(profile) = self.profiles.get(id).cloned() else {
-            return;
-        };
-        let layout = self.layout.clone();
-        let scripts = self.scripts.scripts.clone();
         let token = self.profile_switch_request;
         self.profile_switch = Some(PendingSwitch {
             token,
-            inputs: inputs.clone(),
-            ready: false,
+            selected: self.profiles.selected_id().cloned(),
+            generation: self.generation,
+            checked: self.script_check(id),
+            prepared: None,
             connect_after,
         });
         self.view.notice = Some(info_notice(format!(
             "正在校验配置「{}」及覆写脚本…",
-            profile.name
+            req.profile.name
         )));
         self.spawn(async move {
-            Internal::ProfileSwitchChecked {
-                token,
-                result: check_switch(binary, layout, profile, scripts, inputs).await,
-            }
+            Internal::ProfileSwitchChecked(token, Box::new(runtime::prepare_start(req).await))
         });
     }
 
-    pub(super) fn on_profile_switch_checked(&mut self, token: u64, result: AppResult<()>) {
-        let Some(pending) = self
-            .profile_switch
-            .as_ref()
-            .filter(|p| p.token == token)
-            .cloned()
-        else {
+    pub(super) fn on_profile_switch_checked(
+        &mut self,
+        token: u64,
+        result: AppResult<PreparedStart>,
+    ) {
+        let Some(pending) = self.profile_switch.as_mut().filter(|p| p.token == token) else {
             return;
         };
-        if !self.profile_switch_is_current(&pending.inputs) {
-            return;
-        }
         match result {
-            Ok(()) => {
-                if let Some(pending) = self.profile_switch.as_mut() {
-                    pending.ready = true;
-                }
-                self.resume_profile_switch();
-            }
+            Ok(prepared) => pending.prepared = Some(prepared),
             Err(error) => {
-                self.profile_switch = None;
-                self.reject_profile_switch(&pending.inputs.profile_id, error);
+                let pending = self.profile_switch.take().expect("matched above");
+                if self.switch_is_current(&pending) {
+                    self.finish_script_check(&pending.checked, Some(&error));
+                    self.reject_profile_switch(&pending.checked.profile_id, &error);
+                }
             }
         }
     }
 
-    /// Lifecycle completions resume a checked switch after the old start or
-    /// reload finishes, so no old worker can write a config during the switch.
+    fn switch_is_current(&mut self, pending: &PendingSwitch) -> bool {
+        if pending.generation != self.generation
+            || pending.selected.as_ref() != self.profiles.selected_id()
+        {
+            return false;
+        }
+        let id = &pending.checked.profile_id;
+        if pending.checked != self.script_check(id) {
+            self.begin_profile_switch(id, pending.connect_after);
+            return false;
+        }
+        true
+    }
+
     pub(super) fn resume_profile_switch(&mut self) {
         if self.view.service_busy
             || matches!(
@@ -118,62 +116,155 @@ impl AppCore {
                     | RuntimeStatus::Reloading
                     | RuntimeStatus::Stopping
             )
+            || self
+                .profile_switch
+                .as_ref()
+                .is_none_or(|p| p.prepared.is_none())
         {
             return;
         }
-        let Some(pending) = self.profile_switch.as_ref().filter(|p| p.ready).cloned() else {
+        let mut pending = self.profile_switch.take().expect("ready switch");
+        if !self.switch_is_current(&pending) {
+            return;
+        }
+        let id = &pending.checked.profile_id;
+        self.finish_script_check(&pending.checked, None);
+        if !pending.connect_after && self.running.is_none() {
+            if let Err(error) = self.commit_profile_switch(id) {
+                self.reject_profile_switch(id, &error);
+            }
+            return;
+        }
+        let previous = match self
+            .running
+            .as_ref()
+            .map(|r| runtime::snapshot_start(&self.layout, r))
+            .transpose()
+        {
+            Ok(previous) => previous,
+            Err(error) => {
+                self.reject_profile_switch(id, &error);
+                return;
+            }
+        };
+        let Some(binary) = self.require_binary() else {
             return;
         };
-        if !self.profile_switch_is_current(&pending.inputs) {
+        let prepared = pending.prepared.take().expect("ready switch");
+        let running = self.running.take();
+        let layout = self.layout.clone();
+        self.view.groups.clear();
+        self.connection_source = "切换配置";
+        self.switch_in_flight = true;
+        let generation = self.begin_start();
+        self.spawn(async move {
+            if let Some(running) = running {
+                runtime::stop(running, &layout).await;
+            }
+            Internal::ProfileSwitchStarted(Box::new(SwitchStarted {
+                token: pending.token,
+                generation,
+                checked: pending.checked,
+                result: runtime::start_prepared(&layout, &binary, generation, prepared).await,
+                previous,
+            }))
+        });
+    }
+
+    pub(super) fn on_profile_switch_started(&mut self, started: SwitchStarted) {
+        let SwitchStarted {
+            token,
+            generation,
+            checked,
+            result,
+            previous,
+        } = started;
+        if generation != self.generation {
+            self.stop_cancelled_switch(result.ok());
             return;
         }
-        self.profile_switch = None;
-        self.commit_profile_switch(&pending.inputs.profile_id, pending.connect_after);
-    }
-
-    fn profile_switch_inputs(&self, id: &str) -> Option<SwitchInputs> {
-        Some(SwitchInputs {
-            profile_id: id.to_owned(),
-            revision: self.profiles.get(id)?.active_revision.clone()?,
-            selected: self.profiles.selected_id().cloned(),
-            generation: self.generation,
-            scripts_key: scripts::execution_key(&self.scripts),
-            user: self.user_overlay(),
-            mode: self.settings.routing_mode,
-            tun: self.view.tun_wanted,
-            mixed_port: self.view.mixed_port,
-            allow_lan: self.settings.allow_lan,
-        })
-    }
-
-    fn profile_switch_is_current(&mut self, inputs: &SwitchInputs) -> bool {
-        if inputs.generation != self.generation
-            || inputs.selected != self.profiles.selected_id().cloned()
+        let (target, failure) = match result {
+            Ok(running) => (Some(running), None),
+            Err(error) => (None, Some(error)),
+        };
+        if token == self.profile_switch_request && checked == self.script_check(&checked.profile_id)
         {
-            self.profile_switch = None;
-            return false;
-        }
-        match self.profile_switch_inputs(&inputs.profile_id) {
-            Some(current) if current == *inputs => true,
-            Some(_) => {
-                // Script/settings/revision changes require a fresh preflight.
-                let connect_after = self
-                    .profile_switch
-                    .as_ref()
-                    .is_some_and(|p| p.connect_after);
-                self.begin_profile_switch(&inputs.profile_id, connect_after);
-                false
+            if let Some(running) = target {
+                match self.commit_profile_switch(&checked.profile_id) {
+                    Ok(()) => {
+                        self.switch_in_flight = false;
+                        self.on_started(generation, Ok(running));
+                    }
+                    Err(error) => {
+                        self.reject_profile_switch(&checked.profile_id, &error);
+                        self.restore_after_switch(generation, Some(running), previous, error);
+                    }
+                }
+                return;
             }
-            None => {
-                self.profile_switch = None;
-                false
+            if let Some(error) = &failure {
+                self.reject_profile_switch(&checked.profile_id, error);
             }
+        } else if token == self.profile_switch_request
+            && self.profiles.get(&checked.profile_id).is_some()
+        {
+            self.begin_profile_switch(&checked.profile_id, true);
         }
+        let reason = failure.unwrap_or_else(|| {
+            AppError::new(AppErrorKind::Cancelled, STAGE, "切换目标或配置已变化")
+        });
+        self.restore_after_switch(generation, target, previous, reason);
     }
 
-    fn reject_profile_switch(&mut self, id: &str, error: AppError) {
+    fn restore_after_switch(
+        &mut self,
+        generation: u64,
+        target: Option<Running>,
+        previous: Option<PreparedStart>,
+        error: AppError,
+    ) {
+        let layout = self.layout.clone();
+        let binary = self.binary.clone();
+        self.spawn(async move {
+            if let Some(target) = target {
+                runtime::stop(target, &layout).await;
+            }
+            let result = match (binary, previous) {
+                (Some(binary), Some(previous)) => {
+                    runtime::start_prepared(&layout, &binary, generation, previous).await
+                }
+                _ => Err(error),
+            };
+            Internal::ProfileSwitchRestored(generation, Box::new(result))
+        });
+    }
+
+    pub(super) fn on_profile_switch_restored(
+        &mut self,
+        generation: u64,
+        result: AppResult<Running>,
+    ) {
+        if generation != self.generation {
+            self.stop_cancelled_switch(result.ok());
+            return;
+        }
+        self.switch_in_flight = false;
+        self.connection_source = "恢复切换前的配置";
+        self.on_started(generation, result);
+    }
+
+    fn stop_cancelled_switch(&mut self, running: Option<Running>) {
+        let layout = self.layout.clone();
+        self.spawn(async move {
+            if let Some(running) = running {
+                runtime::stop(running, &layout).await;
+            }
+            Internal::ProfileSwitchStopped
+        });
+    }
+
+    fn reject_profile_switch(&mut self, id: &str, error: &AppError) {
         let name = self.profile_log_name(id);
-        self.record_script_error(id, &error);
         self.record_operation("切换配置", &name, "手动", "失败", &error.user_message());
         self.view.notice = Some(
             Notice::error(format!(
@@ -184,16 +275,12 @@ impl AppCore {
         );
     }
 
-    fn commit_profile_switch(&mut self, id: &str, connect_after: bool) {
+    fn commit_profile_switch(&mut self, id: &str) -> AppResult<()> {
         let mut next = self.profiles.clone();
-        if let Err(error) = next.select(id).and_then(|()| next.save(&self.layout)) {
-            let name = self.profile_log_name(id);
-            self.record_operation("切换配置", &name, "手动", "失败", &error.user_message());
-            self.view.notice = Some(error_notice(&error));
-            return;
-        }
+        next.select(id)?;
+        next.save(&self.layout)?;
         self.profiles = next;
-        self.clear_script_errors(id);
+        self.failed_overlay = None;
         let name = self.profile_log_name(id);
         self.record_operation(
             "切换配置",
@@ -203,37 +290,6 @@ impl AppCore {
             "组合校验通过，已保存选择",
         );
         self.refresh_profiles_view();
-        let previous = self.running.take();
-        if previous.is_some() || connect_after {
-            self.view.groups.clear();
-            self.connection_source = "切换配置";
-            self.start_after(previous);
-        }
+        Ok(())
     }
-}
-
-async fn check_switch(
-    binary: CoreBinary,
-    layout: Layout,
-    profile: Profile,
-    scripts: Vec<ScriptEntry>,
-    inputs: SwitchInputs,
-) -> AppResult<()> {
-    let raw = revisions::read_raw(&layout, &profile, &inputs.revision)?;
-    let scripted = pipeline::build_scripted(&layout, &scripts, &raw)?;
-    let secret = runtime::random_secret()?;
-    let overlay = ManagedOverlay {
-        mixed_port: inputs.mixed_port,
-        allow_lan: inputs.allow_lan,
-        controller: runtime::PLACEHOLDER_CONTROLLER,
-        secret: &secret,
-        log_level: runtime::CORE_LOG_LEVEL,
-        profile_id: &profile.id,
-        mode: inputs.mode,
-        tun: inputs.tun,
-        user: &inputs.user,
-    };
-    pipeline::prepare(&binary, &layout, &new_id(), &raw, &scripted, &overlay)
-        .await
-        .map(|_| ())
 }

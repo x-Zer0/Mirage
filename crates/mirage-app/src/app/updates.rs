@@ -443,7 +443,7 @@ impl AppCore {
         self.refresh_profiles_view();
     }
 
-    fn load_url(&self, key: &str) -> AppResult<reqwest::Url> {
+    pub(super) fn load_url(&self, key: &str) -> AppResult<reqwest::Url> {
         let bytes = self.secrets.get(key)?.ok_or_else(|| {
             AppError::new(
                 AppErrorKind::Storage,
@@ -451,9 +451,9 @@ impl AppCore {
                 "找不到已保存的订阅地址，请删除后重新添加",
             )
         })?;
-        let text = String::from_utf8(bytes.to_vec())
+        let text = std::str::from_utf8(&bytes)
             .map_err(|_| AppError::new(AppErrorKind::Storage, STAGE, "订阅地址已损坏"))?;
-        net::parse_url(&text)
+        net::parse_url(text)
     }
 
     /// Mixed port of an up core, for the Auto/ViaLocalCore egress (§12.2).

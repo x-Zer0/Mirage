@@ -1,10 +1,10 @@
 //! Rules page (iteration 2 §2, §3): extra rules and hosts share one save
 //! flow — validate → `-t` on the active config → save → hot reload (§1.3).
 use super::pipeline::{self, OverlayCheck};
-use super::runtime::CheckedOverlay;
+use super::script_status::ScriptCheck;
 use super::state::{Notice, OverrideView};
 use super::{AppCore, Internal, error_notice, info_notice};
-use crate::cores::mihomo::compose::UserOverlay;
+use crate::cores::mihomo::compose::{Composed, UserOverlay};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::overrides::hosts::{self, Hosts};
 use crate::overrides::rules::{self, Rules};
@@ -24,8 +24,7 @@ impl OverrideKind {
     }
 }
 
-/// Overlay notes from the kernel check (skipped rules etc.).
-pub type CheckResult = Result<Vec<String>, AppError>;
+pub type CheckResult = Result<Composed, AppError>;
 
 impl AppCore {
     pub(super) fn refresh_override_views(&mut self) {
@@ -94,21 +93,16 @@ impl AppCore {
             return;
         };
         self.override_view(kind).saving = true;
-        let scripts_key = crate::overrides::scripts::execution_key(&self.scripts);
-        let checked = CheckedOverlay {
-            profile_id: check.profile.id.clone(),
-            revision: check.revision.clone(),
-            tun: check.tun,
-            user: check.user.clone(),
-            scripts_key,
-        };
+        let checked = self.override_check_key(&check);
+        let generation = check.controller.as_ref().map(|_| self.generation);
         self.spawn(async move {
             Internal::OverrideChecked {
                 kind,
                 enabled,
                 text,
                 checked,
-                result: pipeline::check_overlay(check).await,
+                generation,
+                result: pipeline::check_overlay(&check).await.map(|p| p.composed),
             }
         });
     }
@@ -139,20 +133,30 @@ impl AppCore {
         kind: OverrideKind,
         enabled: bool,
         text: String,
-        checked: CheckedOverlay,
+        checked: ScriptCheck,
+        generation: Option<u64>,
         result: CheckResult,
     ) {
         self.override_view(kind).saving = false;
-        let context = super::script_status::ScriptCheck {
-            profile_id: checked.profile_id.clone(),
-            revision: Some(checked.revision.clone()),
-            scripts_key: checked.scripts_key.clone(),
-        };
-        self.finish_script_check(&context, result.as_ref().err());
+        let current = self
+            .override_candidate(kind, enabled, &text)
+            .ok()
+            .and_then(|user| self.overlay_check(user))
+            .map(|check| self.override_check_key(&check));
+        if generation != self.running.as_ref().map(|_| self.generation)
+            || current.as_ref() != Some(&checked)
+        {
+            self.save_override(kind, enabled, text);
+            return;
+        }
         match result {
-            Ok(notes) => {
-                self.checked_overlay = Some(checked);
+            Ok(mut composed) => {
+                let notes = std::mem::take(&mut composed.user_notes);
+                if let Some(generation) = generation {
+                    self.checked_overlay = Some((generation, checked.clone(), composed));
+                }
                 self.commit_override(kind, enabled, text, Some(notes));
+                self.finish_script_check(&checked, None);
             }
             Err(e) => {
                 let action = format!("保存{}", kind.label());
@@ -183,6 +187,7 @@ impl AppCore {
     ) {
         let action = format!("保存{}", kind.label());
         if let Err(e) = self.store_override(kind, enabled, &text) {
+            self.checked_overlay = None;
             self.record_operation(&action, "", "手动", "失败", &e.user_message());
             self.view.notice = Some(error_notice(&e));
             return;
@@ -220,6 +225,7 @@ impl AppCore {
                 .collect();
         }
         self.refresh_override_views();
+        self.refresh_scripts_view();
         self.record_operation(
             &action,
             "",
@@ -228,8 +234,6 @@ impl AppCore {
             &format!("{count} 条{}", if enabled { "" } else { "（未启用）" }),
         );
         let reload = self.sync_user_overlay();
-        // Only the reload this save started may skip its check.
-        self.checked_overlay = None;
         let mut message = format!(
             "{}已保存{}",
             kind.label(),
@@ -270,13 +274,40 @@ impl AppCore {
     /// Check against the selected profile's active revision, as the next
     /// start or reload would compose it. `None`: nothing to check yet.
     pub(super) fn overlay_check(&self, user: UserOverlay) -> Option<OverlayCheck> {
-        let profile = self.profiles.selected()?.clone();
+        let profile = self.profiles.selected()?;
+        let mut check = self.profile_check(profile, user)?;
+        if let Some(running) = self.running.as_ref().filter(|r| r.profile_id == profile.id) {
+            check.mixed_port = running.mixed_port;
+            check.allow_lan = running.allow_lan;
+            check.tun = running.process.service().is_some();
+            check.controller = Some((running.controller_addr, running.secret.clone()));
+        }
+        Some(check)
+    }
+
+    pub(super) fn override_check_key(&self, check: &OverlayCheck) -> ScriptCheck {
+        let mut key = self.script_check(&check.profile.id);
+        key.user = check.user.clone();
+        key.mixed_port = check.mixed_port;
+        key.allow_lan = check.allow_lan;
+        key.tun = check.tun;
+        key
+    }
+
+    pub(super) fn profile_check(
+        &self,
+        profile: &crate::domain::model::Profile,
+        user: UserOverlay,
+    ) -> Option<OverlayCheck> {
         Some(OverlayCheck {
             binary: self.binary.clone()?,
             layout: self.layout.clone(),
             revision: profile.active_revision.clone()?,
-            profile,
+            profile: profile.clone(),
             mixed_port: self.settings.mixed_port,
+            allow_lan: self.settings.allow_lan,
+            mode: self.settings.routing_mode,
+            controller: None,
             tun: self.view.tun_wanted,
             user,
             scripts: self.scripts.scripts.clone(),

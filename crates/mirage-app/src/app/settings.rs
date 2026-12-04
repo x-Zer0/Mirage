@@ -133,6 +133,7 @@ impl AppCore {
         }
         self.refresh_settings_view();
         self.view.settings.revision += 1;
+        self.refresh_scripts_view();
         self.apply_saved_settings(listener_changed, bypass_changed, autostart_changed);
         // Hot reload (iteration 2 §1.3); the outcome replaces the notice.
         if overlay_changed && !listener_changed && self.sync_user_overlay() {
@@ -243,6 +244,7 @@ impl AppCore {
             self.view.notice = Some(error_notice(&e));
             return;
         }
+        self.refresh_scripts_view();
         if self.running.is_none() {
             let starting = matches!(
                 self.view.runtime,

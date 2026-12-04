@@ -282,6 +282,7 @@ pub struct ScriptRowState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScriptsView {
     pub rows: Vec<ScriptRowState>,
+    pub status: String,
     /// Save+apply in flight.
     pub saving: bool,
     /// Zero on the initial snapshot and when the saved index could not be loaded.

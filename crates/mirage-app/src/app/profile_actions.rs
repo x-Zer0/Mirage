@@ -152,6 +152,7 @@ impl AppCore {
             self.view.notice = Some(error_notice(&e));
             return;
         }
+        self.script_checks.remove(id);
         if starting_selected || self.running.as_ref().is_some_and(|r| r.profile_id == id) {
             self.disconnect();
         }
@@ -210,6 +211,7 @@ impl AppCore {
     }
 
     pub(super) fn refresh_profiles_view(&mut self) {
+        self.refresh_scripts_view();
         self.view_dirty = true;
         let selected = self.profiles.selected_id().cloned().unwrap_or_default();
         self.view.selected_profile = selected.clone();

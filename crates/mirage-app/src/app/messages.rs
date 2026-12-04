@@ -77,7 +77,7 @@ pub enum Command {
     /// Add a new script: download body → validate → save → insert at top.
     AddScript {
         name: String,
-        url: String,
+        url: SecretString,
         /// 0 = manual refresh only.
         interval_hours: u32,
     },
@@ -126,12 +126,13 @@ pub(super) enum Internal {
     Started(
         u64,
         super::script_status::ScriptCheck,
+        Option<AppError>,
         Box<Result<Running, AppError>>,
     ),
-    ProfileSwitchChecked {
-        token: u64,
-        result: Result<(), AppError>,
-    },
+    ProfileSwitchChecked(u64, Box<Result<runtime::PreparedStart, AppError>>),
+    ProfileSwitchStarted(Box<super::profile_switch::SwitchStarted>),
+    ProfileSwitchRestored(u64, Box<Result<Running, AppError>>),
+    ProfileSwitchStopped,
     CoreExited {
         generation: u64,
         detail: String,
@@ -151,7 +152,7 @@ pub(super) enum Internal {
         operation_id: String,
         profile_id: ProfileId,
         revision: RevisionId,
-        attempted_scripts_key: Vec<(String, String)>,
+        checked: super::script_status::ScriptCheck,
         outcome: runtime::ReloadOutcome,
     },
     LoopbackListed(Result<Vec<crate::platform::windows::loopback::AppContainer>, AppError>),
@@ -160,15 +161,14 @@ pub(super) enum Internal {
         kind: super::overrides::OverrideKind,
         enabled: bool,
         text: String,
-        checked: runtime::CheckedOverlay,
+        checked: super::script_status::ScriptCheck,
+        generation: Option<u64>,
         result: super::overrides::CheckResult,
     },
     OverlayApplied {
         generation: u64,
-        attempted: crate::cores::mihomo::compose::UserOverlay,
+        attempted: super::script_status::ScriptCheck,
         previous: crate::cores::mihomo::compose::UserOverlay,
-        /// `(id, sha)` execution key of the scripts the reload composed with.
-        attempted_scripts_key: Vec<(String, String)>,
         /// Key the core ran before the attempt; restored when the attempt fails.
         previous_scripts_key: Vec<(String, String)>,
         outcome: runtime::OverlayOutcome,
@@ -193,11 +193,16 @@ pub(super) enum Internal {
     /// Diagnostics bundle written (or the user cancelled the save dialog).
     DiagnosticsExported(Result<Option<diagnostics::Bundle>, AppError>),
     // --- Override-script completions ---
+    ScriptsChecked(u64, super::script_status::ScriptCheck, Result<(), AppError>),
     ScriptDownloaded {
         /// None = new entry; Some(id) = refresh of an existing one.
         existing_id: Option<crate::overrides::scripts::ScriptId>,
         name: String,
         result: Result<(crate::overrides::scripts::ScriptEntry, String), AppError>,
     },
-    FinalRulesReady(super::script_status::ScriptCheck, Result<String, AppError>),
+    FinalRulesReady(
+        u64,
+        super::script_status::ScriptCheck,
+        Result<String, AppError>,
+    ),
 }

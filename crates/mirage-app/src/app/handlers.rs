@@ -101,11 +101,26 @@ impl AppCore {
             Internal::CoreVerified(result) => self.on_core_verified(result),
             Internal::StartupAccountsDue => self.startup_accounts_due(),
             Internal::Imported(object, result) => self.on_imported(object, result),
-            Internal::Started(generation, checked, result) => {
-                self.on_started(generation, checked, *result)
+            Internal::Started(generation, checked, check_error, result) => {
+                if generation == self.generation {
+                    self.finish_script_check(&checked, check_error.as_ref());
+                }
+                self.on_started(generation, *result)
             }
-            Internal::ProfileSwitchChecked { token, result } => {
-                self.on_profile_switch_checked(token, result)
+            Internal::ProfileSwitchChecked(token, result) => {
+                self.on_profile_switch_checked(token, *result)
+            }
+            Internal::ProfileSwitchStarted(started) => self.on_profile_switch_started(*started),
+            Internal::ProfileSwitchRestored(generation, result) => {
+                self.on_profile_switch_restored(generation, *result)
+            }
+            Internal::ProfileSwitchStopped => {
+                self.switch_in_flight = false;
+                if self.view.runtime == RuntimeStatus::Stopping {
+                    self.view.runtime = RuntimeStatus::Stopped;
+                    self.view_dirty = true;
+                    self.record_operation("断开连接", "", "系统", "成功", "代理内核已停止");
+                }
             }
             Internal::CoreExited { generation, detail } => self.on_core_exited(generation, detail),
             Internal::Groups(generation, epoch, result) => {
@@ -132,14 +147,14 @@ impl AppCore {
                 operation_id,
                 profile_id,
                 revision,
-                attempted_scripts_key,
+                checked,
                 outcome,
             } => self.on_reloaded(
                 generation,
                 operation_id,
                 profile_id,
                 revision,
-                attempted_scripts_key,
+                checked,
                 outcome,
             ),
             Internal::LoopbackListed(result) => self.on_loopback_listed(result),
@@ -149,20 +164,19 @@ impl AppCore {
                 enabled,
                 text,
                 checked,
+                generation,
                 result,
-            } => self.on_override_checked(kind, enabled, text, checked, result),
+            } => self.on_override_checked(kind, enabled, text, checked, generation, result),
             Internal::OverlayApplied {
                 generation,
                 attempted,
                 previous,
-                attempted_scripts_key,
                 previous_scripts_key,
                 outcome,
             } => self.on_overlay_applied(
                 generation,
                 attempted,
                 previous,
-                attempted_scripts_key,
                 previous_scripts_key,
                 outcome,
             ),
@@ -184,13 +198,16 @@ impl AppCore {
             }
             Internal::GeoUpdated(result) => self.on_geo_updated(result),
             Internal::DiagnosticsExported(result) => self.on_diagnostics_exported(result),
+            Internal::ScriptsChecked(request, checked, result) => {
+                self.on_scripts_checked(request, checked, result)
+            }
             Internal::ScriptDownloaded {
                 existing_id,
                 name,
                 result,
             } => self.on_script_downloaded(existing_id, name, result),
-            Internal::FinalRulesReady(checked, result) => {
-                self.on_final_rules_ready(checked, result)
+            Internal::FinalRulesReady(request, checked, result) => {
+                self.on_final_rules_ready(request, checked, result)
             }
         }
         self.resume_profile_switch();

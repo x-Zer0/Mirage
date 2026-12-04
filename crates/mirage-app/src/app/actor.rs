@@ -70,7 +70,17 @@ impl AppCore {
             Default::default()
         });
         let (scripts, scripts_revision) = match crate::overrides::scripts::load(&layout) {
-            Ok(scripts) => (scripts, 1),
+            Ok(mut scripts) => {
+                match crate::overrides::scripts::migrate_urls(&layout, &mut scripts, &secrets) {
+                    Ok(()) => (scripts, 1),
+                    Err(e) => {
+                        view.notice = Some(error_notice(&e.append(
+                            "。脚本地址迁移未完成，已暂停写入脚本清单。请检查凭据存储和清单后重启 Mirage。",
+                        )));
+                        (scripts, 0)
+                    }
+                }
+            }
             Err(e) => {
                 let e = e.append("。请修复脚本列表文件后重启 Mirage。");
                 view.notice = Some(error_notice(&e));
@@ -88,6 +98,7 @@ impl AppCore {
             generation: 0,
             profile_switch_request: 0,
             profile_switch: None,
+            switch_in_flight: false,
             delay_tests: Default::default(),
             connectivity_request: 0,
             connectivity_task: None,
@@ -114,8 +125,11 @@ impl AppCore {
             rules,
             scripts,
             scripts_revision,
+            final_rules_request: 0,
             scripts_fetching: HashSet::new(),
-            script_errors: HashMap::new(),
+            script_checks: HashMap::new(),
+            running_script_error: None,
+            offline_check_request: 0,
             failed_overlay: None,
             checked_overlay: None,
             startup_accounts_pending: false,
@@ -217,7 +231,6 @@ impl AppCore {
         }
         self.refresh_settings_view();
         self.refresh_override_views();
-        self.refresh_scripts_view();
         self.refresh_profiles_view();
         self.refresh_accounts_view();
         self.publish();

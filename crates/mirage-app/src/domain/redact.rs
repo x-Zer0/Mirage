@@ -10,6 +10,9 @@ struct Rule {
     replacement: &'static str,
 }
 
+static URLS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s"<>]+"#).expect("valid URL pattern"));
+
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     let rule = |pattern: &str, replacement| Rule {
         pattern: Regex::new(pattern).expect("valid redaction pattern"),
@@ -21,8 +24,8 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             r#"(?i)([?&](?:token|key|auth|password|passwd|pwd|sid|secret|uuid)=)[^&#\s'"]+"#,
             "${1}***",
         ),
-        // URL path token truncation: keep only first 8 chars of path
-        rule(r"(https?://[^/]+/)[^?#]{8,}", "${1}********"),
+        // URL path token truncation: keep the origin and a masked path.
+        rule(r#"(https?://[^/?#\s"<>]+/)[^?#\s"<>]{8,}"#, "${1}********"),
         // Authorization headers, with or without a Bearer scheme.
         rule(
             r#"(?i)(authorization"?\s*[:=]\s*"?)(?:bearer\s+)?[^\s,'"}]+"#,
@@ -43,7 +46,25 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 
 /// Returns `input` with known secret shapes masked. Borrowed when nothing matched.
 pub fn redact_text(input: &str) -> Cow<'_, str> {
-    let mut out = Cow::Borrowed(input);
+    apply_rules(Cow::Borrowed(input))
+}
+
+/// Persistent logs and exported diagnostics show only the host of a URL.
+/// A provider may sign any path, query parameter or fragment.
+pub fn redact_log(input: &str) -> Cow<'_, str> {
+    let out = URLS.replace_all(input, |found: &regex::Captures<'_>| {
+        reqwest::Url::parse(&found[0])
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(|host| format!("{}://{host}", url.scheme()))
+            })
+            .unwrap_or_else(|| "[网址]".to_owned())
+    });
+    apply_rules(out)
+}
+
+fn apply_rules(mut out: Cow<'_, str>) -> Cow<'_, str> {
     for rule in RULES.iter() {
         if let Cow::Owned(replaced) = rule.pattern.replace_all(&out, rule.replacement) {
             out = Cow::Owned(replaced);
@@ -54,7 +75,8 @@ pub fn redact_text(input: &str) -> Cow<'_, str> {
 
 /// A value that must never reach a log line, e.g. a full subscription URL.
 /// `Debug` prints a placeholder; read it with [`SecretString::expose`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(transparent)]
 pub struct SecretString(String);
 
 impl SecretString {

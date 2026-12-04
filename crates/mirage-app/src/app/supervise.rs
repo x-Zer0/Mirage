@@ -72,6 +72,7 @@ impl AppCore {
         self.generation += 1;
         let generation = self.generation;
         self.view.runtime = RuntimeStatus::Restarting;
+        self.refresh_scripts_view();
         self.view.notice = Some(info_notice(format!(
             "内核意外退出，{} 秒后第 {}/{} 次重启",
             delay.as_secs(),
@@ -116,6 +117,7 @@ impl AppCore {
             "多次重启失败，已停止重试并恢复系统网络设置",
         );
         self.view.runtime = RuntimeStatus::Failed("内核多次意外退出".into());
+        self.refresh_scripts_view();
         self.view.notice = Some(
             error_notice(&AppError::new(
                 AppErrorKind::CoreExited,

@@ -65,8 +65,8 @@ pub fn run_script(
     script_name: &str,
     config_yaml: &str,
 ) -> Result<String, ScriptError> {
-    let config: serde_yaml_ng::Value = serde_yaml_ng::from_str(config_yaml)
-        .map_err(|e| ScriptError::new(script_name, "输入配置解析失败", e.to_string()))?;
+    let config = mirage_ipc::policy::parse(config_yaml)
+        .map_err(|e| ScriptError::new(script_name, "输入配置解析失败", e))?;
 
     let rt = Runtime::new()
         .map_err(|e| ScriptError::new(script_name, "JS 运行时初始化失败", e.to_string()))?;
