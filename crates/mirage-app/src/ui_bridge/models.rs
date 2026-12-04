@@ -285,6 +285,15 @@ fn apply_scripts(
     }
 }
 
+pub(super) fn matching_groups(groups: ModelRc<GroupRow>, query: SharedString) -> ModelRc<i32> {
+    let query = query.trim().to_lowercase();
+    rc(groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| query.is_empty() || group.name.to_lowercase().contains(&query))
+        .filter_map(|(index, _)| i32::try_from(index).ok()))
+}
+
 /// Keeps nested node models alive when only latency or selection changes.
 fn update_groups(w: &MainWindow, groups: &[&ProxyGroupView], list: &ListOptions) {
     let current = w.get_groups();

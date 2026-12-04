@@ -224,6 +224,7 @@ export component MainWindow inherits Window {
     callback copy-profile-url(string);
     callback set-update-policy(string, int, int);
     callback select-node(string, string);
+    pure callback matching-groups([GroupRow], string) -> [int];
     callback test-delay(string);
     callback sort-nodes(bool);
     callback set-system-proxy(bool);
@@ -368,6 +369,7 @@ export component MainWindow inherits Window {
                 filter <=> root.node-filter;
                 current-group <=> root.node-group;
                 select-node(g, n) => { root.select-node(g, n); }
+                matching-groups(groups, query) => { return root.matching-groups(groups, query); }
                 test-delay(g) => { root.test-delay(g); }
                 sort-changed(on) => { root.sort-nodes(on); }
                 filter-changed(text) => { root.filter-nodes(text); }

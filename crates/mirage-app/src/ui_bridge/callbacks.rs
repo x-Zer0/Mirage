@@ -74,6 +74,7 @@ fn wire_profiles(window: &MainWindow, commands: &Commands) {
 }
 
 fn wire_nodes(window: &MainWindow, commands: &Commands) {
+    window.on_matching_groups(super::models::matching_groups);
     let c = commands.clone();
     window.on_select_node(move |group, node| {
         send(

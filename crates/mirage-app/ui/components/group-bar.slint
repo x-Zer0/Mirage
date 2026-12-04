@@ -1,0 +1,190 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { IconButton } from "icon-button.slint";
+import { Theme } from "theme.slint";
+
+component GroupChip inherits Rectangle {
+    in property <string> name;
+    in property <bool> selected;
+    in property <length> width-limit;
+    callback activated();
+
+    width: min(label.preferred-width + 24px, root.width-limit);
+    height: 32px;
+    border-radius: 6px;
+    background: root.selected ? Theme.nav-selected : touch.has-hover ? Theme.nav-hover : Theme.sidebar;
+    accessible-role: tab;
+    accessible-label: root.name;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.activated(); }
+
+    label := Text {
+        x: 12px;
+        width: max(0px, parent.width - 24px);
+        text: root.name;
+        color: root.selected ? Theme.accent : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+    if label.preferred-width > label.width: Tooltip {
+        VerticalLayout {
+            padding: 8px;
+            Text { text: root.name; color: Theme.text; }
+        }
+    }
+}
+
+export component GroupBar inherits Rectangle {
+    in property <int> count;
+    in property <int> current;
+    in property <length> available-height;
+    pure callback name-at(int) -> string;
+    pure callback matching(string) -> [int];
+    callback selected(int);
+
+    height: 32px;
+    min-width: 0px;
+    property <bool> overflow: tabs.preferred-width > root.width;
+    property <length> offset;
+    property <length> max-offset: max(0px, tabs.preferred-width - viewport.width);
+    property <length> shown-offset: clamp(root.offset, 0px, root.max-offset);
+    property <int> selection-request;
+
+    function choose(index: int) {
+        root.selected(index);
+        root.selection-request += 1;
+    }
+
+    function reveal(left: length, width: length) {
+        root.offset = clamp(root.shown-offset, left + width - viewport.width, left);
+    }
+    changed overflow => { if !root.overflow && picker.is-open { picker.close(); } }
+
+    viewport := Rectangle {
+        x: 0px;
+        width: root.width - (root.overflow ? opener.width + 6px : 0px);
+        height: root.height;
+        clip: true;
+        TouchArea {
+            scroll-event(event) => {
+                if root.max-offset <= 0px { return reject; }
+                root.offset = clamp(root.shown-offset - event.delta-x - event.delta-y, 0px, root.max-offset);
+                return accept;
+            }
+            tabs := HorizontalLayout {
+                x: -root.shown-offset;
+                width: self.preferred-width;
+                height: parent.height;
+                spacing: 6px;
+                for i in root.count: tab := GroupChip {
+                    name: root.name-at(i);
+                    selected: i == root.current;
+                    // A fixed limit independent of overflow keeps the strip measurement stable.
+                    width-limit: max(32px, root.width - opener.width - 6px);
+                    activated => {
+                        root.choose(i);
+                        root.reveal(self.x, self.width);
+                    }
+                    // Track layout changes without responding to manual strip scrolling.
+                    property <{selected: bool, left: length, width: length, viewport: length, request: int}> reveal-state: {
+                        selected: self.selected,
+                        left: self.x,
+                        width: self.width,
+                        viewport: viewport.width,
+                        request: self.selected ? root.selection-request : 0,
+                    };
+                    changed reveal-state => { if self.selected { root.reveal(self.x, self.width); } }
+                    init => { if self.selected { root.reveal(self.x, self.width); } }
+                }
+            }
+        }
+    }
+    opener := IconButton {
+        x: parent.width - self.width;
+        width: 32px;
+        height: 32px;
+        visible: root.overflow;
+        enabled: self.visible;
+        background: picker.is-open ? Theme.nav-selected : Theme.sidebar;
+        icon-color: picker.is-open ? Theme.accent : Theme.text-muted;
+        icon: @image-url("../../assets/icons/lucide/layout-grid.svg");
+        label: "全部分组";
+        clicked => { picker.show(); }
+    }
+
+    picker := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: root.width;
+        height: min(panel.content-height, root.available-height);
+        close-policy: close-on-click-outside;
+        forward-focus: search;
+
+        panel := Rectangle {
+            property <[int]> matches: root.matching(search.text);
+            property <length> results-height: self.matches.length == 0 ? 32px : cards.preferred-height;
+            property <length> content-height: list.y + self.results-height + 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: 8px;
+            background: Theme.surface;
+            search := LineEdit {
+                x: 10px;
+                y: 10px;
+                width: parent.width - 20px;
+                height: 32px;
+                placeholder-text: "搜索分组";
+                edited => { list.content-y = 0px; }
+                accepted => {
+                    if panel.matches.length == 1 {
+                        root.choose(panel.matches[0]);
+                        picker.close();
+                    }
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape { picker.close(); return accept; }
+                    return reject;
+                }
+            }
+            list := ScrollView {
+                x: 10px;
+                y: search.y + search.height + 8px;
+                width: parent.width - 20px;
+                height: max(0px, parent.height - self.y - 10px);
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: panel.results-height;
+
+                cards := FlexboxLayout {
+                    x: 0px;
+                    width: max(0px, list.width - 14px);
+                    height: self.preferred-height;
+                    spacing: 6px;
+                    alignment: start;
+                    for idx in panel.matches: card := GroupChip {
+                        name: root.name-at(idx);
+                        selected: idx == root.current;
+                        width-limit: cards.width;
+                        activated => { root.choose(idx); picker.close(); }
+                        init => {
+                            if self.selected && search.text == "" {
+                                list.content-y = -clamp(self.y + self.height - list.height,
+                                    0px, max(0px, list.content-height - list.height));
+                            }
+                        }
+                    }
+                }
+                if panel.matches.length == 0: Text {
+                    height: 32px;
+                    text: "没有匹配的分组";
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
