@@ -1,7 +1,7 @@
 //! Slint bridge for the override-script tab (routing-override-subscriptions.md §8).
 //!
-//! The working copy lives in a thread-local `VecModel<ScriptRow>`.  Toggle,
-//! move, and delete modify the local model immediately; "保存并应用" collects
+//! The working copy lives in a thread-local `VecModel<ScriptRow>`. Toggle
+//! and move modify the local model immediately; "保存并应用" collects
 //! the full ordered list and sends `Command::SaveScripts` to the app actor.
 
 use super::{Command, MainWindow, ScriptRow, send};
@@ -35,30 +35,7 @@ pub fn wire(window: &MainWindow, commands: &mpsc::Sender<Command>) {
     });
 
     // Move up (-1) or down (+1).
-    window.on_move_script(|id, delta| {
-        let id = id.to_string();
-        ROWS.with(|rows| {
-            let Some(from) = (0..rows.row_count())
-                .find(|&i| rows.row_data(i).is_some_and(|r| r.id == id.as_str()))
-            else {
-                return;
-            };
-            let to = match delta {
-                d if d < 0 && from > 0 => from - 1,
-                d if d > 0 && from + 1 < rows.row_count() => from + 1,
-                _ => return,
-            };
-            let row = rows.remove(from);
-            rows.insert(to, row);
-            // Re-number priorities.
-            for i in 0..rows.row_count() {
-                if let Some(mut r) = rows.row_data(i) {
-                    r.priority = i32::try_from(i + 1).unwrap_or(i32::MAX);
-                    rows.set_row_data(i, r);
-                }
-            }
-        });
-    });
+    window.on_move_script(|id, delta| move_row(&id, delta));
 
     // Refresh delegates immediately to the actor.
     let c = commands.clone();
@@ -66,18 +43,10 @@ pub fn wire(window: &MainWindow, commands: &mpsc::Sender<Command>) {
         send(&c, Command::RefreshScript(id.to_string()));
     });
 
-    // Delete removes from local model and immediately sends to actor.
+    // Wait for the actor's saved revision before removing a row.
     let c = commands.clone();
     window.on_delete_script(move |id| {
-        let id_str = id.to_string();
-        ROWS.with(|rows| {
-            if let Some(i) = (0..rows.row_count())
-                .find(|&i| rows.row_data(i).is_some_and(|r| r.id == id_str.as_str()))
-            {
-                rows.remove(i);
-            }
-        });
-        send(&c, Command::DeleteScript(id_str));
+        send(&c, Command::DeleteScript(id.to_string()));
     });
 
     // "保存并应用": collect working copy and send.
@@ -105,6 +74,27 @@ pub fn wire(window: &MainWindow, commands: &mpsc::Sender<Command>) {
     });
 }
 
+fn move_row(id: &str, delta: i32) {
+    ROWS.with(|rows| {
+        let Some(from) = rows.iter().position(|row| row.id == id) else {
+            return;
+        };
+        let to = match delta {
+            d if d < 0 && from > 0 => from - 1,
+            d if d > 0 && from + 1 < rows.row_count() => from + 1,
+            _ => return,
+        };
+        let row = rows.remove(from);
+        rows.insert(to, row);
+        for i in 0..rows.row_count() {
+            if let Some(mut row) = rows.row_data(i) {
+                row.priority = i32::try_from(i + 1).unwrap_or(i32::MAX);
+                rows.set_row_data(i, row);
+            }
+        }
+    });
+}
+
 /// Replace the working model from the saved state pushed by models.rs.
 /// Called whenever the saved script list changes (revision bump).
 pub fn reset(w: &MainWindow, rows: &[ScriptRowState]) {
@@ -124,6 +114,29 @@ pub fn reset(w: &MainWindow, rows: &[ScriptRowState]) {
                 .collect::<Vec<_>>(),
         );
         w.set_script_rows(ModelRc::from(model.clone()));
+    });
+}
+
+/// Download/runtime updates must not overwrite unsaved toggles or ordering.
+pub fn sync_status(rows: &[ScriptRowState]) {
+    ROWS.with(|model| {
+        for i in 0..model.row_count() {
+            let Some(mut row) = model.row_data(i) else {
+                continue;
+            };
+            let Some(saved) = rows.iter().find(|saved| saved.id == row.id.as_str()) else {
+                continue;
+            };
+            if row.status != saved.status.as_str()
+                || row.status_level != saved.status_level
+                || row.fetching != saved.fetching
+            {
+                row.status = saved.status.as_str().into();
+                row.status_level = saved.status_level;
+                row.fetching = saved.fetching;
+                model.set_row_data(i, row);
+            }
+        }
     });
 }
 

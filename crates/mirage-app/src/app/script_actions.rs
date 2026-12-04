@@ -3,9 +3,9 @@
 //! "保存并应用": save the ordered list → compose candidate → `mihomo -t` →
 //! hot reload on success; keep running combination + notice on failure.
 //! "刷新": re-download one script's body, keeping position and enabled state.
-//! "删除": remove entry + content file, then recompose.
+//! "删除": persist the remaining list, remove the content file, then recompose.
 
-use super::state::Notice;
+use super::state::{Notice, RuntimeStatus};
 use super::{AppCore, Internal, error_notice, info_notice};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::domain::model::{DEFAULT_SUBSCRIPTION_UA, EgressPolicy, new_id, now};
@@ -19,106 +19,12 @@ const MAX_SCRIPT_CONTENT: usize = scripts::MAX_SCRIPT_BYTES;
 impl AppCore {
     /// "保存并应用": commit the draft list and hot-reload if connected.
     pub(super) fn save_scripts(&mut self, entries: Vec<ScriptUiEntry>) {
-        if self.scripts_applying {
-            return;
-        }
         // Merge ui draft back into the stored entries, preserving download
         // state (sha, last_fetched, last_error) for existing scripts.
         let merged = self.merge_ui_entries(entries);
         let new_file = ScriptsFile { scripts: merged };
-
-        if let Err(e) = scripts::save(&self.layout, &new_file) {
-            self.view.notice = Some(error_notice(&e));
-            return;
-        }
-        self.scripts = new_file;
-        self.scripts_revision += 1;
-        self.refresh_scripts_view();
-
-        // If not connected, done.
-        let (Some(running), Some(binary)) = (&self.running, self.binary.clone()) else {
-            self.view.notice = Some(info_notice("覆写脚本已保存，下次连接时生效"));
-            return;
-        };
-        let profile_id = running.profile_id.clone();
-        let Some(profile) = self.profiles.get(&profile_id).cloned() else {
-            self.view.notice = Some(info_notice("覆写脚本已保存"));
-            return;
-        };
-        let Some(rev_id) = profile.active_revision.clone() else {
-            self.view.notice = Some(info_notice("覆写脚本已保存（当前配置无活跃版本）"));
-            return;
-        };
-        let layout = self.layout.clone();
-        let scripts = self.scripts.scripts.clone();
-        let user = self.user_overlay();
-        let mixed_port = self.view.mixed_port;
-        let tun = self.view.tun_wanted;
-        let mode = self.settings.routing_mode;
-        let profile_id_clone = profile_id.clone();
-        let generation = self.generation;
-
-        self.scripts_applying = true;
-        self.view.notice = Some(info_notice("正在校验覆写脚本…"));
-
-        self.spawn(async move {
-            use crate::app::pipeline;
-            use crate::app::runtime::{CORE_LOG_LEVEL, PLACEHOLDER_CONTROLLER, random_secret};
-            use crate::cores::mihomo::compose::ManagedOverlay;
-            use crate::subscriptions::revisions;
-
-            let result: AppResult<()> = async {
-                let raw = revisions::read_raw(&layout, &profile, &rev_id)?;
-                let scripted = pipeline::build_scripted(&layout, &scripts, &raw)?;
-                let secret = random_secret()?;
-                let overlay = ManagedOverlay {
-                    mixed_port,
-                    allow_lan: false,
-                    controller: PLACEHOLDER_CONTROLLER,
-                    secret: &secret,
-                    log_level: CORE_LOG_LEVEL,
-                    profile_id: &profile_id_clone,
-                    mode,
-                    tun,
-                    user: &user,
-                };
-                pipeline::prepare(&binary, &layout, &new_id(), &raw, &scripted, &overlay).await?;
-                Ok(())
-            }
-            .await;
-            Internal::ScriptsApplied { generation, result }
-        });
-    }
-
-    pub(super) fn on_scripts_applied(&mut self, generation: u64, result: AppResult<()>) {
-        self.scripts_applying = false;
-        if generation != self.generation {
-            return;
-        }
-        match result {
-            Ok(()) => {
-                // sync_user_overlay compares the saved list with the running key and reloads.
-                let reloaded = self.sync_user_overlay();
-                let msg = if reloaded {
-                    "覆写脚本已保存，正在热重载"
-                } else {
-                    "覆写脚本已保存并应用"
-                };
-                self.view.notice = Some(info_notice(msg));
-            }
-            Err(e) => {
-                let stage = match e.kind {
-                    AppErrorKind::ScriptFailed => "脚本执行",
-                    AppErrorKind::ConfigCheckFailed => "内核校验",
-                    AppErrorKind::PolicyRejected => "策略应用",
-                    _ => "覆写脚本",
-                };
-                self.view.notice = Some(Notice::error(format!(
-                    "覆写脚本{}失败，当前运行原始配置：{}",
-                    stage,
-                    e.user_message()
-                )));
-            }
+        if self.commit_scripts(new_file, true) {
+            self.apply_saved_scripts("覆写脚本已保存");
         }
     }
 
@@ -163,24 +69,31 @@ impl AppCore {
     ) {
         if let Some(ref id) = existing_id {
             self.scripts_fetching.remove(id);
+            if !self.scripts.scripts.iter().any(|s| &s.id == id) {
+                // A refresh may finish after the entry was deleted.
+                scripts::remove_content(&self.layout, id);
+                self.refresh_scripts_view();
+                return;
+            }
         }
         match result {
             Ok(entry) => {
-                let id = entry.id.clone();
-                if let Some(e) = self.scripts.scripts.iter_mut().find(|s| s.id == id) {
-                    *e = entry;
+                let mut updated = self.scripts.scripts.clone();
+                if let Some(e) = updated.iter_mut().find(|s| s.id == entry.id) {
+                    // Keep edits saved while the download was in flight.
+                    e.content_sha256 = entry.content_sha256;
+                    e.last_fetched = entry.last_fetched;
+                    e.last_error = entry.last_error;
                 } else {
-                    self.scripts.scripts.insert(0, entry);
+                    updated.insert(0, entry);
                 }
-                if let Err(e) = scripts::save(&self.layout, &self.scripts) {
-                    tracing::warn!(error = %e, "script list save failed after download");
+                let new_file = ScriptsFile { scripts: updated };
+                if !self.commit_scripts(new_file, existing_id.is_none()) {
+                    return;
                 }
-                self.scripts_revision += 1;
-                self.refresh_scripts_view();
                 // Auto-apply after refresh if connected.
                 if existing_id.is_some() && self.running.is_some() {
-                    let entries = self.scripts_as_ui_entries();
-                    self.save_scripts(entries);
+                    self.apply_saved_scripts(&format!("脚本「{name}」已刷新"));
                 } else {
                     self.view.notice = Some(info_notice(format!("脚本「{name}」已下载")));
                 }
@@ -206,21 +119,13 @@ impl AppCore {
         let Some(pos) = self.scripts.scripts.iter().position(|s| s.id == id) else {
             return;
         };
-        scripts::remove_content(&self.layout, &id);
-        self.scripts.scripts.remove(pos);
-        if let Err(e) = scripts::save(&self.layout, &self.scripts) {
-            self.view.notice = Some(error_notice(&e));
+        let mut remaining = self.scripts.scripts.clone();
+        remaining.remove(pos);
+        if !self.commit_scripts(ScriptsFile { scripts: remaining }, true) {
             return;
         }
-        self.scripts_revision += 1;
-        self.refresh_scripts_view();
-        // Recompose if connected.
-        if self.running.is_some() {
-            let entries = self.scripts_as_ui_entries();
-            self.save_scripts(entries);
-        } else {
-            self.view.notice = Some(info_notice("脚本已删除"));
-        }
+        scripts::remove_content(&self.layout, &id);
+        self.apply_saved_scripts("脚本已删除");
     }
 
     /// "查看最终规则": compose once and show the final `rules` list.
@@ -266,14 +171,7 @@ impl AppCore {
                 let prepared =
                     pipeline::prepare(&binary, &layout, &new_id(), &raw, &scripted, &overlay)
                         .await?;
-                let rules: Vec<&str> = prepared
-                    .composed
-                    .yaml
-                    .lines()
-                    .skip_while(|l| !l.trim_start().starts_with("rules:"))
-                    .take(500)
-                    .collect();
-                Ok(rules.join("\n"))
+                super::final_rules::format(&prepared.composed.yaml)
             }
             .await;
             Internal::FinalRulesReady(result)
@@ -283,12 +181,9 @@ impl AppCore {
     pub(super) fn on_final_rules_ready(&mut self, result: AppResult<String>) {
         match result {
             Ok(text) => {
-                let preview = if text.len() > 2000 {
-                    format!("{}…（已截断）", &text[..2000])
-                } else {
-                    text
-                };
-                self.view.notice = Some(Notice::info(format!("最终规则预览：\n{preview}")));
+                self.view.final_rules.revision += 1;
+                self.view.final_rules.text = text.into();
+                self.view_dirty = true;
             }
             Err(e) => {
                 self.view.notice = Some(error_notice(&e));
@@ -299,6 +194,42 @@ impl AppCore {
     // -----------------------------------------------------------------------
     // State helpers
     // -----------------------------------------------------------------------
+
+    /// Commit storage before changing the saved list in memory or in the UI.
+    fn commit_scripts(&mut self, file: ScriptsFile, list_changed: bool) -> bool {
+        if let Err(e) = scripts::save(&self.layout, &file) {
+            self.refresh_scripts_view();
+            self.view.notice = Some(error_notice(&e));
+            return false;
+        }
+        self.scripts = file;
+        if list_changed {
+            self.scripts_revision += 1;
+        }
+        self.refresh_scripts_view();
+        true
+    }
+
+    /// The reload pipeline validates once; its completion also picks up saves
+    /// made during an earlier start or reload.
+    fn apply_saved_scripts(&mut self, action: &str) {
+        self.failed_overlay = None;
+        let busy = matches!(
+            self.view.runtime,
+            RuntimeStatus::Starting | RuntimeStatus::Restarting | RuntimeStatus::Reloading
+        );
+        let reloading = self.sync_user_overlay();
+        let tail = if busy {
+            "当前操作完成后将应用最新脚本"
+        } else if reloading {
+            "正在校验并热重载"
+        } else if self.running.is_some() {
+            "当前配置已同步"
+        } else {
+            "下次连接时生效"
+        };
+        self.view.notice = Some(info_notice(format!("{action}，{tail}")));
+    }
 
     /// Rebuild `ScriptsView` from `self.scripts` and push to `self.view`.
     pub(super) fn refresh_scripts_view(&mut self) {
@@ -349,9 +280,10 @@ impl AppCore {
             .collect();
         self.view.scripts = super::state::ScriptsView {
             rows,
-            saving: self.scripts_applying,
             revision: self.scripts_revision,
+            ..Default::default()
         };
+        self.view_dirty = true;
     }
 
     fn merge_ui_entries(&self, ui: Vec<ScriptUiEntry>) -> Vec<ScriptEntry> {
@@ -369,19 +301,6 @@ impl AppCore {
             }
         }
         merged
-    }
-
-    fn scripts_as_ui_entries(&self) -> Vec<ScriptUiEntry> {
-        self.scripts
-            .scripts
-            .iter()
-            .map(|s| ScriptUiEntry {
-                id: s.id.clone(),
-                name: s.name.clone(),
-                enabled: s.enabled,
-                interval_hours: s.interval_hours,
-            })
-            .collect()
     }
 
     /// Add a new script: download → validate → write content → insert at the

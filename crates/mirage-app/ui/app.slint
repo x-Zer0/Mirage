@@ -10,7 +10,7 @@ import { AccountRow } from "components/account-info.slint";
 import { AccountDialog } from "providers/ziyoumao.slint";
 import { ProfileDetails } from "pages/profile-details.slint";
 import { Overlay } from "components/overlay.slint";
-import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, TextEdit } from "std-widgets.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { LogsPage, ConnectionRow, OperationRow } from "pages/logs.slint";
 import { RulesPage, RuleRow, ScriptRow } from "pages/rules.slint";
@@ -167,6 +167,8 @@ export component MainWindow inherits Window {
     callback toggle-script(string, bool);  // id, enabled
     callback move-script(string, int);     // id, delta (-1 up / +1 down)
     callback view-final-rules();
+    in property <string> final-rules-text;
+    public function show-final-rules() { final-rules-dialog.show(); }
     // Add-script dialog working fields.
     private property <string> sd-name;
     private property <string> sd-url;
@@ -640,6 +642,27 @@ export component MainWindow inherits Window {
                     rule-delete-dialog.close();
                 }
             }
+        }
+    }
+    final-rules-dialog := Overlay {
+        width: root.width;
+        height: root.height;
+        title: "最终规则预览";
+        panel-width: 760px;
+        Text {
+            text: "按已保存的脚本与附加规则合成；规则顺序与内核最终配置一致。";
+            color: Theme.text-muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        TextEdit {
+            text: root.final-rules-text;
+            read-only: true;
+            preferred-height: min(420px, root.height - 220px);
+            min-height: 120px;
+            wrap: no-wrap;
+            font-size: 14px;
+            accessible-label: "最终规则（只读）";
         }
     }
     script-add-dialog := Overlay {

@@ -29,6 +29,7 @@ pub(super) fn forward_state(
                         models::apply_tray(&t, &snapshot);
                     }
                     show_notices(&w, &snapshot, shared);
+                    show_final_rules(&w, &snapshot, shared);
                 });
             });
             if posted.is_err() || state.changed().await.is_err() {
@@ -37,6 +38,14 @@ pub(super) fn forward_state(
             tokio::time::sleep(STATE_THROTTLE).await;
         }
     });
+}
+
+fn show_final_rules(w: &MainWindow, s: &AppStateView, shared: &mut Shared) {
+    if s.final_rules.revision > shared.final_rules_revision {
+        shared.final_rules_revision = s.final_rules.revision;
+        w.set_final_rules_text(s.final_rules.text.as_ref().into());
+        w.invoke_show_final_rules();
+    }
 }
 
 /// New toasts, tray balloons for events that matter while hidden, and the

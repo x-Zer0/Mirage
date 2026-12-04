@@ -288,6 +288,13 @@ pub struct ScriptsView {
     pub revision: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinalRulesPreview {
+    /// Bumped for each successful request, even when the rules are unchanged.
+    pub revision: u64,
+    pub text: std::sync::Arc<str>,
+}
+
 /// Bytes per second from `/traffic` (§6.5 `Event::Traffic`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrafficSample {
@@ -348,6 +355,7 @@ pub struct AppStateView {
     pub rules: OverrideView,
     pub hosts: OverrideView,
     pub scripts: ScriptsView,
+    pub final_rules: FinalRulesPreview,
     pub loopback: LoopbackView,
     pub geo_updating: bool,
     /// A diagnostics bundle is being collected or saved (§18).

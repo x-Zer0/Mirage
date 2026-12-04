@@ -5,6 +5,7 @@ mod connectivity;
 mod delays;
 pub mod diagnostics;
 mod diagnostics_actions;
+mod final_rules;
 mod handle;
 mod handlers;
 pub mod live;
@@ -101,10 +102,8 @@ struct AppCore {
     /// `overrides/scripts.json` as saved: the global ordered override-script
     /// list (routing-override-subscriptions.md §6.1).
     scripts: crate::overrides::scripts::ScriptsFile,
-    /// Script list version, bumped on every change so the UI reloads rows.
+    /// Saved list version; download/status updates preserve the UI draft.
     scripts_revision: u64,
-    /// Set while a save+apply of the script list is in flight.
-    scripts_applying: bool,
     /// Script ids with a download/refresh in flight.
     scripts_fetching: HashSet<crate::overrides::scripts::ScriptId>,
     /// Overlay and script key of the last failed reload; not retried until either changes.

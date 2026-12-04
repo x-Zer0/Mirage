@@ -189,9 +189,5 @@ pub(super) enum Internal {
         name: String,
         result: Result<crate::overrides::scripts::ScriptEntry, AppError>,
     },
-    ScriptsApplied {
-        generation: u64,
-        result: Result<(), AppError>,
-    },
     FinalRulesReady(Result<String, AppError>),
 }

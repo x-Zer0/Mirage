@@ -78,7 +78,7 @@ pub fn apply(w: &MainWindow, s: &std::sync::Arc<AppStateView>, applied: &mut App
         apply_rules(w, s, prev);
     }
     if prev.is_none_or(|p| p.scripts != s.scripts) {
-        apply_scripts(w, &s.scripts);
+        apply_scripts(w, &s.scripts, prev.map(|p| &p.scripts));
     }
     if prev.is_none_or(|p| p.logs.revision != s.logs.revision) {
         apply_logs(w, &s.logs, prev.map(|p| p.logs.as_ref()));
@@ -270,10 +270,18 @@ fn apply_hosts(w: &MainWindow, s: &AppStateView) {
     w.set_hosts_saving(h.saving);
 }
 
-fn apply_scripts(w: &MainWindow, s: &crate::app::state::ScriptsView) {
+fn apply_scripts(
+    w: &MainWindow,
+    s: &crate::app::state::ScriptsView,
+    prev: Option<&crate::app::state::ScriptsView>,
+) {
     w.set_scripts_saving(s.saving);
     w.set_scripts_revision(i32::try_from(s.revision).unwrap_or(0));
-    super::scripts_editor::reset(w, &s.rows);
+    if prev.is_none_or(|p| p.revision != s.revision) {
+        super::scripts_editor::reset(w, &s.rows);
+    } else {
+        super::scripts_editor::sync_status(&s.rows);
+    }
 }
 
 /// Keeps nested node models alive when only latency or selection changes.

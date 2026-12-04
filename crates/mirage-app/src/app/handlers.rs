@@ -176,9 +176,6 @@ impl AppCore {
                 name,
                 result,
             } => self.on_script_downloaded(existing_id, name, result),
-            Internal::ScriptsApplied { generation, result } => {
-                self.on_scripts_applied(generation, result)
-            }
             Internal::FinalRulesReady(result) => self.on_final_rules_ready(result),
         }
     }

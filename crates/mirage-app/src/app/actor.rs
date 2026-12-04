@@ -108,7 +108,6 @@ impl AppCore {
             rules,
             scripts,
             scripts_revision: 0,
-            scripts_applying: false,
             scripts_fetching: HashSet::new(),
             failed_overlay: None,
             checked_overlay: None,

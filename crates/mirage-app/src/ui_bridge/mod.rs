@@ -92,6 +92,8 @@ struct Shared {
     shown_seq: u64,
     /// Last system-only notice already raised as a balloon.
     shown_system_seq: u64,
+    /// Last successful final-rules preview already opened.
+    final_rules_revision: u64,
     close_to_tray: bool,
     close_hint_shown: bool,
 }
