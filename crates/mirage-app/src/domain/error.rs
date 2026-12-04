@@ -84,6 +84,8 @@ impl AppErrorKind {
 pub struct AppError {
     pub kind: AppErrorKind,
     pub stage: &'static str,
+    /// Stable source identity for attributing a script failure in the UI.
+    pub script_id: Option<String>,
     detail: String,
 }
 
@@ -92,6 +94,7 @@ impl AppError {
         Self {
             kind,
             stage,
+            script_id: None,
             detail: redact_text(detail.as_ref()).into_owned(),
         }
     }
@@ -102,6 +105,11 @@ impl AppError {
 
     pub fn internal(stage: &'static str, err: impl fmt::Display) -> Self {
         Self::new(AppErrorKind::Internal, stage, err.to_string())
+    }
+
+    pub fn with_script(mut self, id: impl Into<String>) -> Self {
+        self.script_id = Some(id.into());
+        self
     }
 
     /// Adds context (e.g. a hint) to the detail; still redacted.

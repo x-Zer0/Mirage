@@ -2,7 +2,9 @@
 use super::runtime::ReloadOutcome;
 use super::state::{Notice, RuntimeStatus};
 use super::{AppCore, Internal, info_notice, runtime, updates::profile_time};
+use crate::domain::error::AppError;
 use crate::domain::model::{FetchRecord, ProfileId, RevisionId, Validity, now};
+use crate::overrides::scripts;
 use crate::subscriptions::revisions;
 
 impl AppCore {
@@ -77,6 +79,7 @@ impl AppCore {
             running.user = req.user.clone();
         }
         let generation = self.generation;
+        let attempted_scripts_key = scripts::execution_key(&self.scripts);
         let profile_id = profile_id.clone();
         let Some(operation_id) = self.update_operations.get(&profile_id).cloned() else {
             return;
@@ -92,6 +95,7 @@ impl AppCore {
                 operation_id,
                 profile_id,
                 revision: candidate,
+                attempted_scripts_key,
                 outcome,
             }
         });
@@ -103,6 +107,7 @@ impl AppCore {
         operation_id: String,
         profile_id: ProfileId,
         revision: RevisionId,
+        attempted_scripts_key: Vec<(String, String)>,
         outcome: ReloadOutcome,
     ) {
         if self.update_operations.get(&profile_id) != Some(&operation_id) {
@@ -120,33 +125,19 @@ impl AppCore {
             .unwrap_or_default();
         match outcome {
             ReloadOutcome::Applied => {
-                tracing::info!(profile = %profile_id, "hot reload applied");
-                let saved = self.mark_good(&profile_id, &revision);
-                self.complete_revision_log(&profile_id, &revision, saved, "新配置已应用");
-                self.view.notice = Some(info_notice(format!(
-                    "\"{name}\" 已更新并热重载，节点选择已恢复"
-                )));
+                self.finish_reloaded_revision(&profile_id, &revision, &name, None);
             }
             ReloadOutcome::AppliedWithoutOverlay(reason) => {
-                tracing::warn!(profile = %profile_id, %reason, "hot reload applied without overlay");
-                let saved = self.mark_good(&profile_id, &revision);
-                self.complete_revision_log(
+                self.finish_reloaded_revision(&profile_id, &revision, &name, Some(reason));
+            }
+            ReloadOutcome::Rejected(error) => {
+                self.reject_reloaded_revision(
                     &profile_id,
                     &revision,
-                    saved,
-                    "新配置已应用，附加规则 / Hosts / IPv6 设置未生效",
+                    &name,
+                    &attempted_scripts_key,
+                    &error,
                 );
-                if let Some(running) = self.running.as_mut() {
-                    // Not retried until the user changes the overlay again.
-                    let failed = std::mem::take(&mut running.user);
-                    self.failed_overlay = Some((
-                        failed,
-                        crate::overrides::scripts::execution_key(&self.scripts),
-                    ));
-                    self.view.notice = Some(Notice::error(format!(
-                        "\"{name}\" 已更新，但与附加规则 / Hosts / IPv6 设置一起应用失败，                         当前不带这些设置运行，请在“规则”或“设置”页检查后重新保存：{reason}"
-                    )));
-                }
             }
             ReloadOutcome::RolledBack(reason) => {
                 self.finish_update_log(
@@ -182,6 +173,60 @@ impl AppCore {
         self.save_profiles();
         self.refresh_profiles_view();
         self.commit_queued_revision();
+    }
+
+    fn finish_reloaded_revision(
+        &mut self,
+        profile_id: &ProfileId,
+        revision: &RevisionId,
+        name: &str,
+        without_overlay: Option<String>,
+    ) {
+        self.clear_script_errors(profile_id);
+        let saved = self.mark_good(profile_id, revision);
+        let Some(reason) = without_overlay else {
+            tracing::info!(profile = %profile_id, "hot reload applied");
+            self.complete_revision_log(profile_id, revision, saved, "新配置已应用");
+            self.view.notice = Some(info_notice(format!(
+                "\"{name}\" 已更新并热重载，节点选择已恢复"
+            )));
+            return;
+        };
+        tracing::warn!(profile = %profile_id, %reason, "hot reload applied without overlay");
+        self.complete_revision_log(
+            profile_id,
+            revision,
+            saved,
+            "新配置已应用，附加规则 / Hosts / IPv6 设置未生效",
+        );
+        if let Some(running) = self.running.as_mut() {
+            // Not retried until the user changes the overlay again.
+            let failed = std::mem::take(&mut running.user);
+            self.failed_overlay = Some((
+                failed,
+                crate::overrides::scripts::execution_key(&self.scripts),
+            ));
+            self.view.notice = Some(Notice::error(format!(
+                "\"{name}\" 已更新，但与附加规则 / Hosts / IPv6 设置一起应用失败，当前不带这些设置运行，请在“规则”或“设置”页检查后重新保存：{reason}"
+            )));
+        }
+    }
+
+    fn reject_reloaded_revision(
+        &mut self,
+        profile_id: &str,
+        revision: &str,
+        name: &str,
+        attempted_scripts_key: &[(String, String)],
+        error: &AppError,
+    ) {
+        if scripts::execution_key(&self.scripts) == attempted_scripts_key {
+            self.record_script_candidate_error(profile_id, revision, error);
+        }
+        let reason = error.user_message();
+        let text = format!("新版本未应用，仍运行上一次成功的配置：{reason}");
+        self.finish_update_log(profile_id, "失败", &text);
+        self.view.notice = Some(Notice::error(format!("\"{name}\" {text}")));
     }
 
     pub(super) fn commit_queued_revision(&mut self) {

@@ -122,7 +122,15 @@ pub(super) enum Internal {
     },
     CoreVerified(Result<CoreBinary, AppError>),
     Imported(String, Result<pipeline::ImportOutcome, AppError>),
-    Started(u64, Result<Running, AppError>),
+    Started(
+        u64,
+        super::script_status::ScriptCheck,
+        Box<Result<Running, AppError>>,
+    ),
+    ProfileSwitchChecked {
+        token: u64,
+        result: Result<(), AppError>,
+    },
     CoreExited {
         generation: u64,
         detail: String,
@@ -142,6 +150,7 @@ pub(super) enum Internal {
         operation_id: String,
         profile_id: ProfileId,
         revision: RevisionId,
+        attempted_scripts_key: Vec<(String, String)>,
         outcome: runtime::ReloadOutcome,
     },
     LoopbackListed(Result<Vec<crate::platform::windows::loopback::AppContainer>, AppError>),
@@ -189,5 +198,5 @@ pub(super) enum Internal {
         name: String,
         result: Result<crate::overrides::scripts::ScriptEntry, AppError>,
     },
-    FinalRulesReady(Result<String, AppError>),
+    FinalRulesReady(super::script_status::ScriptCheck, Result<String, AppError>),
 }

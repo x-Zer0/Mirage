@@ -224,6 +224,8 @@ pub struct CheckedOverlay {
 #[derive(Debug)]
 pub enum ReloadOutcome {
     Applied,
+    /// A script failed during candidate composition before changing the running core.
+    Rejected(AppError),
     /// The candidate only failed with the user overlay; it runs without it
     /// and stays valid (iteration 2 §1.1).
     AppliedWithoutOverlay(String),
@@ -236,32 +238,31 @@ pub enum ReloadOutcome {
 #[derive(Debug)]
 pub enum OverlayOutcome {
     Applied,
-    /// `mihomo -t` refused the new overlay; the core was not touched.
-    Rejected(String),
+    /// Composition, validation or rollback preparation failed; the core was not touched.
+    Rejected(AppError),
     /// The new overlay failed to apply; the core runs the previous one again.
     RolledBack(String),
     NeedsRestart(String),
 }
 
 /// Re-composes the running revision with a changed user overlay: `-t`
-/// first (unless `checked`), then hot reload, falling back to `previous`
+/// first (unless `checked`), then hot reload, falling back to the saved run YAML
 /// (iteration 2 §1.3). The revision itself is never marked invalid by an
 /// overlay failure.
-pub async fn reapply(
-    req: ReloadRequest,
-    binary: CoreBinary,
-    previous: UserOverlay,
-    checked: bool,
-) -> OverlayOutcome {
+pub async fn reapply(req: ReloadRequest, binary: CoreBinary, checked: bool) -> OverlayOutcome {
     let rev = &req.candidate;
     let composed = match compose_revision(&req, rev, &req.user) {
         Ok(composed) => composed,
-        Err(e) => return OverlayOutcome::Rejected(e.user_message()),
+        Err(e) => return OverlayOutcome::Rejected(e),
     };
     if !checked && let Err(e) = check::check(&binary, &req.layout, &new_id(), &composed.yaml).await
     {
-        return OverlayOutcome::Rejected(e.user_message());
+        return OverlayOutcome::Rejected(e);
     }
+    let previous = match snapshot_run_config(&req) {
+        Ok(previous) => previous,
+        Err(e) => return OverlayOutcome::Rejected(e),
+    };
     let reason = match apply_composed(&req, composed).await {
         Ok(()) => return OverlayOutcome::Applied,
         Err(e) => {
@@ -269,7 +270,7 @@ pub async fn reapply(
             e.user_message()
         }
     };
-    match apply_revision(&req, rev, &previous).await {
+    match apply_composed(&req, previous).await {
         Ok(()) => OverlayOutcome::RolledBack(reason),
         Err(e) => {
             tracing::error!(error = %e, "overlay rollback failed");
@@ -278,10 +279,31 @@ pub async fn reapply(
     }
 }
 
+/// Capture the exact previous composition before replacing the runtime file.
+/// Old script bodies may already have been refreshed or removed from the cache.
+fn snapshot_run_config(req: &ReloadRequest) -> AppResult<Composed> {
+    let yaml = std::fs::read_to_string(req.layout.run_config())
+        .map_err(|e| AppError::storage(STAGE, e))?;
+    let summary = compose::summarize(&compose::parse(&yaml)?);
+    Ok(Composed {
+        yaml,
+        summary,
+        policy_notes: Vec::new(),
+        user_notes: Vec::new(),
+    })
+}
+
 /// Hot-applies a checked revision to the running core, rolling back to
 /// last_good on failure (§8 steps 7–9, §16.4).
 pub async fn reload(req: ReloadRequest) -> ReloadOutcome {
-    let reason = match apply_revision(&req, &req.candidate, &req.user).await {
+    let applied = match compose_revision(&req, &req.candidate, &req.user) {
+        Ok(composed) => apply_composed(&req, composed).await,
+        Err(error) if error.kind == AppErrorKind::ScriptFailed => {
+            return ReloadOutcome::Rejected(error);
+        }
+        Err(error) => Err(error),
+    };
+    let reason = match applied {
         Ok(()) => return ReloadOutcome::Applied,
         Err(e) => {
             tracing::warn!(error = %e, "hot reload failed, rolling back");

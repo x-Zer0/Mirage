@@ -143,6 +143,12 @@ impl AppCore {
         result: CheckResult,
     ) {
         self.override_view(kind).saving = false;
+        let context = super::script_status::ScriptCheck {
+            profile_id: checked.profile_id.clone(),
+            revision: Some(checked.revision.clone()),
+            scripts_key: checked.scripts_key.clone(),
+        };
+        self.finish_script_check(&context, result.as_ref().err());
         match result {
             Ok(notes) => {
                 self.checked_overlay = Some(checked);

@@ -78,19 +78,24 @@ impl AppCore {
             user: self.user_overlay(),
             scripts: self.scripts.scripts.clone(),
         };
+        let checked = self.script_check(&req.profile.id);
         self.spawn(async move {
             if let Some(previous) = previous {
                 runtime::stop(previous, &req.layout).await;
             }
-            Internal::Started(generation, runtime::start(req).await)
+            Internal::Started(generation, checked, Box::new(runtime::start(req).await))
         });
     }
 
     pub(super) fn on_started(
         &mut self,
         generation: u64,
+        checked: super::script_status::ScriptCheck,
         result: Result<runtime::Running, AppError>,
     ) {
+        if generation == self.generation {
+            self.finish_script_check(&checked, result.as_ref().err());
+        }
         match result {
             Ok(running) if generation == self.generation => {
                 if self.view.runtime == RuntimeStatus::Restarting {
@@ -120,6 +125,7 @@ impl AppCore {
                 self.update_tun_state(running.process.service().is_some());
                 self.watch_exit(&running);
                 self.running = Some(running);
+                self.refresh_scripts_view();
                 self.ensure_sysproxy();
                 self.refresh_groups();
                 self.view.routing_mode = None;

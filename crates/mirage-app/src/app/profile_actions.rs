@@ -135,45 +135,6 @@ impl AppCore {
         self.refresh_profiles_view();
     }
 
-    pub(super) fn select_profile(&mut self, id: &str) {
-        if self.profiles.selected_id().map(String::as_str) == Some(id) {
-            return;
-        }
-        let name = self.profile_log_name(id);
-        if let Err(e) = self
-            .profiles
-            .select(id)
-            .and_then(|()| self.profiles.save(&self.layout))
-        {
-            self.record_operation("切换配置", &name, "手动", "失败", &e.user_message());
-            self.view.notice = Some(error_notice(&e));
-            return;
-        }
-        self.record_operation(
-            "切换配置",
-            &name,
-            "手动",
-            "成功",
-            "已保存选择；运行状态另行记录",
-        );
-        self.refresh_profiles_view();
-        if self.running.is_some() || self.view.runtime == crate::app::state::RuntimeStatus::Starting
-        {
-            self.generation += 1; // 作废旧启动任务
-            if let Some(previous) = self.running.take() {
-                // Switching is one commit transaction: the old core must release the
-                // port before the new one starts, so both steps run in one task.
-                self.view.groups.clear();
-                self.connection_source = "切换配置";
-                self.start_after(Some(previous));
-            } else {
-                // Starting 期间没有 running，直接启动新配置
-                self.connection_source = "切换配置";
-                self.start_after(None);
-            }
-        }
-    }
-
     pub(super) fn remove_profile(&mut self, id: &str) {
         if self.view.login_busy {
             return;

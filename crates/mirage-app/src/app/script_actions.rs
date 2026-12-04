@@ -168,6 +168,7 @@ impl AppCore {
             self.view.notice = Some(Notice::error("当前配置无活跃版本".into()));
             return;
         };
+        let checked = self.script_check(&profile.id);
         let layout = self.layout.clone();
         let scripts = self.scripts.scripts.clone();
         let user = self.user_overlay();
@@ -202,11 +203,16 @@ impl AppCore {
                 super::final_rules::format(&prepared.composed.yaml)
             }
             .await;
-            Internal::FinalRulesReady(result)
+            Internal::FinalRulesReady(checked, result)
         });
     }
 
-    pub(super) fn on_final_rules_ready(&mut self, result: AppResult<String>) {
+    pub(super) fn on_final_rules_ready(
+        &mut self,
+        checked: super::script_status::ScriptCheck,
+        result: AppResult<String>,
+    ) {
+        self.finish_script_check(&checked, result.as_ref().err());
         match result {
             Ok(text) => {
                 self.view.final_rules.revision += 1;
@@ -262,6 +268,7 @@ impl AppCore {
     /// Rebuild `ScriptsView` from `self.scripts` and push to `self.view`.
     pub(super) fn refresh_scripts_view(&mut self) {
         use super::state::ScriptRowState;
+        let scripts_key = scripts::execution_key(&self.scripts);
         let running_key: Vec<_> = self
             .running
             .as_ref()
@@ -273,13 +280,17 @@ impl AppCore {
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let applied = running_key.iter().any(|(id, _)| id == &s.id);
+                let applied = running_key
+                    .iter()
+                    .any(|(id, sha)| id == &s.id && s.content_sha256.as_ref() == Some(sha));
                 let status = if !s.enabled {
                     "已停用".into()
                 } else if self.scripts_fetching.contains(&s.id) {
                     "正在刷新…".into()
                 } else if let Some(err) = &s.last_error {
                     format!("失败：{err}")
+                } else if let Some(err) = self.script_runtime_error(&s.id, &scripts_key) {
+                    err
                 } else if applied {
                     "已应用".into()
                 } else if s.content_sha256.is_some() {

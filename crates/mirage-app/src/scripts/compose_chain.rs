@@ -48,12 +48,16 @@ pub fn run_chain(input: &ChainInput<'_>) -> Result<ChainOutput, ScriptError> {
             crate::overrides::scripts::read_content(input.layout, &entry.id).map_err(|e| {
                 ScriptError {
                     script: entry.name.clone(),
+                    script_id: Some(entry.id.clone()),
                     stage: "脚本内容读取失败",
                     message: e.user_message(),
                 }
             })?;
         let sha = entry.content_sha256.clone().unwrap_or_default();
-        current = run_script(&content, &entry.name, &current)?;
+        current = run_script(&content, &entry.name, &current).map_err(|mut e| {
+            e.script_id = Some(entry.id.clone());
+            e
+        })?;
         executed.push((entry.id.clone(), sha));
     }
 

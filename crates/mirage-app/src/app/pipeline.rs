@@ -346,11 +346,15 @@ pub fn build_scripted(
         layout,
     })
     .map_err(|e| {
-        crate::domain::error::AppError::new(
+        let error = crate::domain::error::AppError::new(
             crate::domain::error::AppErrorKind::ScriptFailed,
             "scripts.chain",
             e.user_message(),
-        )
+        );
+        match e.script_id {
+            Some(id) => error.with_script(id),
+            None => error,
+        }
     })?;
     Ok(ScriptedConfig {
         yaml: chain.yaml,

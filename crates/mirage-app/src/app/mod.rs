@@ -18,12 +18,14 @@ mod overlay;
 mod overrides;
 mod pipeline;
 mod profile_actions;
+mod profile_switch;
 mod profile_view;
 mod profiles;
 pub mod recovery;
 mod reload;
 mod runtime;
 mod script_actions;
+mod script_status;
 mod session;
 pub mod settings;
 pub mod state;
@@ -64,6 +66,9 @@ struct AppCore {
     profiles: profiles::Profiles,
     running: Option<Running>,
     generation: u64,
+    /// Only the newest requested profile may commit after its preflight.
+    profile_switch_request: u64,
+    profile_switch: Option<profile_switch::PendingSwitch>,
     delay_tests: delays::DelayTests,
     connectivity_request: u64,
     connectivity_task: Option<tokio::task::JoinHandle<()>>,
@@ -106,6 +111,8 @@ struct AppCore {
     scripts_revision: u64,
     /// Script ids with a download/refresh in flight.
     scripts_fetching: HashSet<crate::overrides::scripts::ScriptId>,
+    /// Ephemeral execution failures, keyed by script ID rather than display name.
+    script_errors: HashMap<crate::overrides::scripts::ScriptId, script_status::ScriptRuntimeError>,
     /// Overlay and script key of the last failed reload; not retried until either changes.
     failed_overlay: Option<(
         crate::cores::mihomo::compose::UserOverlay,

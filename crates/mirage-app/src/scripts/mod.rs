@@ -23,6 +23,7 @@ const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub struct ScriptError {
     pub script: String,
+    pub script_id: Option<String>,
     pub stage: &'static str,
     pub message: String,
 }
@@ -31,6 +32,7 @@ impl ScriptError {
     fn new(script: &str, stage: &'static str, message: impl AsRef<str>) -> Self {
         Self {
             script: script.to_owned(),
+            script_id: None,
             stage,
             message: redact_text(message.as_ref()).into_owned(),
         }

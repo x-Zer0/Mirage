@@ -101,7 +101,12 @@ impl AppCore {
             Internal::CoreVerified(result) => self.on_core_verified(result),
             Internal::StartupAccountsDue => self.startup_accounts_due(),
             Internal::Imported(object, result) => self.on_imported(object, result),
-            Internal::Started(generation, result) => self.on_started(generation, result),
+            Internal::Started(generation, checked, result) => {
+                self.on_started(generation, checked, *result)
+            }
+            Internal::ProfileSwitchChecked { token, result } => {
+                self.on_profile_switch_checked(token, result)
+            }
             Internal::CoreExited { generation, detail } => self.on_core_exited(generation, detail),
             Internal::Groups(generation, epoch, result) => {
                 self.on_groups(generation, epoch, result)
@@ -127,8 +132,16 @@ impl AppCore {
                 operation_id,
                 profile_id,
                 revision,
+                attempted_scripts_key,
                 outcome,
-            } => self.on_reloaded(generation, operation_id, profile_id, revision, outcome),
+            } => self.on_reloaded(
+                generation,
+                operation_id,
+                profile_id,
+                revision,
+                attempted_scripts_key,
+                outcome,
+            ),
             Internal::LoopbackListed(result) => self.on_loopback_listed(result),
             Internal::LoopbackSaved(result) => self.on_loopback_saved(result),
             Internal::OverrideChecked {
@@ -176,7 +189,10 @@ impl AppCore {
                 name,
                 result,
             } => self.on_script_downloaded(existing_id, name, result),
-            Internal::FinalRulesReady(result) => self.on_final_rules_ready(result),
+            Internal::FinalRulesReady(checked, result) => {
+                self.on_final_rules_ready(checked, result)
+            }
         }
+        self.resume_profile_switch();
     }
 }
