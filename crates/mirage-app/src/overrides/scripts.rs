@@ -30,8 +30,9 @@ pub struct ScriptEntry {
     /// Refresh interval in hours; 0 = manual only.
     #[serde(default)]
     pub interval_hours: u32,
-    /// Unix timestamp of the last download attempt (success or failure);
-    /// drives the scheduled refresh. None until the first attempt.
+    /// Unix timestamp of the most recent download attempt, including failures;
+    /// scheduled refreshes wait a full interval before trying again.
+    /// None until the first attempt.
     #[serde(default)]
     pub last_fetched: Option<Timestamp>,
     /// SHA-256 hex of the cached `<id>.js`; None until first fetch.
@@ -47,6 +48,15 @@ fn default_true() -> bool {
 }
 
 impl ScriptEntry {
+    /// Enabled controls composition only; cached scripts refresh independently.
+    pub fn is_due(&self, at: Timestamp) -> bool {
+        let interval = i64::from(self.interval_hours) * 3600;
+        interval > 0
+            && self
+                .last_fetched
+                .is_none_or(|last| at.saturating_sub(last) >= interval)
+    }
+
     /// Create a new entry that will be inserted at the top of the list.
     pub fn new(name: String, url: String, interval_hours: u32) -> Self {
         Self {
@@ -118,7 +128,7 @@ pub fn remove_content(layout: &Layout, id: &ScriptId) {
 }
 
 /// UI draft entry for `SaveScripts` — the full ordered list as the user
-/// arranged it.  Only id/enabled/order matter: the URL and download state
+/// arranged it. Only id/name/enabled/order matter: the URL, interval and download state
 /// live in the store and are looked up by id.  New scripts enter through
 /// `Command::AddScript` (download-first), never through this path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,8 +136,6 @@ pub struct ScriptUiEntry {
     pub id: ScriptId,
     pub name: String,
     pub enabled: bool,
-    #[serde(default)]
-    pub interval_hours: u32,
 }
 
 /// Build the execution-order script list for a `ScriptsFile`'s enabled entries.

@@ -17,6 +17,22 @@ const STAGE: &str = "scripts";
 const MAX_SCRIPT_CONTENT: usize = scripts::MAX_SCRIPT_BYTES;
 
 impl AppCore {
+    /// Uses the subscription scheduler's minute tick and the same refresh path
+    /// as manual downloads, including per-id in-flight deduplication.
+    pub(super) fn schedule_due_scripts(&mut self) {
+        let at = now();
+        let due: Vec<ScriptId> = self
+            .scripts
+            .scripts
+            .iter()
+            .filter(|s| s.is_due(at) && !self.scripts_fetching.contains(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        for id in due {
+            self.refresh_script(id);
+        }
+    }
+
     /// "保存并应用": commit the draft list and hot-reload if connected.
     pub(super) fn save_scripts(&mut self, entries: Vec<ScriptUiEntry>) {
         // Merge ui draft back into the stored entries, preserving download
@@ -30,20 +46,25 @@ impl AppCore {
 
     /// Re-download one script's body.
     pub(super) fn refresh_script(&mut self, id: String) {
-        let Some(entry) = self.scripts.scripts.iter().find(|s| s.id == id).cloned() else {
-            return;
-        };
         if self.scripts_fetching.contains(&id) {
             return;
         }
+        let Some(entry) = self.scripts.scripts.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        // Keep this attempt in memory even if persisting its result fails.
+        entry.last_fetched = Some(now());
+        let entry = entry.clone();
         self.scripts_fetching.insert(id.clone());
         self.refresh_scripts_view();
 
         let egress = self.settings.provider_egress;
         let core_port = self.running.as_ref().map(|r| r.mixed_port);
         let layout = self.layout.clone();
+        let permits = self.fetch_permits.clone();
 
         self.spawn(async move {
+            let _permit = permits.acquire_owned().await;
             let result = download_script(&entry, egress, core_port).await;
             let updated = result.and_then(|content| {
                 let sha = scripts::write_content(&layout, &entry.id, &content)?;
@@ -91,9 +112,13 @@ impl AppCore {
                 if !self.commit_scripts(new_file, existing_id.is_none()) {
                     return;
                 }
-                // Auto-apply after refresh if connected.
-                if existing_id.is_some() && self.running.is_some() {
-                    self.apply_saved_scripts(&format!("脚本「{name}」已刷新"));
+                if self.running.is_some() {
+                    let action = if existing_id.is_some() {
+                        "已刷新"
+                    } else {
+                        "已添加"
+                    };
+                    self.apply_saved_scripts(&format!("脚本「{name}」{action}"));
                 } else {
                     self.view.notice = Some(info_notice(format!("脚本「{name}」已下载")));
                 }
@@ -103,9 +128,12 @@ impl AppCore {
                 let err_msg = e.user_message();
                 if let Some(id) = existing_id.as_ref() {
                     if let Some(entry) = self.scripts.scripts.iter_mut().find(|s| &s.id == id) {
+                        entry.last_fetched = Some(now());
                         entry.last_error = Some(err_msg.clone());
                     }
-                    let _ = scripts::save(&self.layout, &self.scripts);
+                    if let Err(save_error) = scripts::save(&self.layout, &self.scripts) {
+                        tracing::warn!(error = %save_error, "script fetch record save failed");
+                    }
                     self.refresh_scripts_view();
                 }
                 self.view.notice =
@@ -294,7 +322,6 @@ impl AppCore {
                 let mut e = existing.clone();
                 e.name = u.name;
                 e.enabled = u.enabled;
-                e.interval_hours = u.interval_hours;
                 merged.push(e);
             } else {
                 tracing::warn!(id = %u.id, "UI draft references unknown script; dropped");
@@ -320,13 +347,16 @@ impl AppCore {
             )));
             return;
         }
+        let interval_hours = interval_hours.min(super::settings::MAX_INTERVAL_HOURS);
         let mut entry = ScriptEntry::new(name.clone(), url, interval_hours);
         let egress = self.settings.provider_egress;
         let core_port = self.running.as_ref().map(|r| r.mixed_port);
         let layout = self.layout.clone();
+        let permits = self.fetch_permits.clone();
 
         self.refresh_scripts_view();
         self.spawn(async move {
+            let _permit = permits.acquire_owned().await;
             let result = download_script(&entry, egress, core_port)
                 .await
                 .and_then(|content| {

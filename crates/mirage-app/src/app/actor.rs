@@ -148,7 +148,11 @@ impl AppCore {
                     self.update_connection_clock();
                     self.expire_node_delays();
                 },
-                _ = schedule.tick() => { self.schedule_due_updates(); self.prune_operation_logs(); },
+                _ = schedule.tick() => {
+                    self.schedule_due_updates();
+                    self.schedule_due_scripts();
+                    self.prune_operation_logs();
+                },
             }
             self.sync_live_streams();
             self.publish();

@@ -15,7 +15,7 @@ const STAGE: &str = "app.settings";
 const MIN_PORT: u16 = 1024;
 const MAX_BYPASS: usize = 4096;
 const MAX_UA: usize = 256;
-const MAX_INTERVAL_HOURS: u32 = 24 * 30;
+pub(super) const MAX_INTERVAL_HOURS: u32 = 24 * 30;
 const MAX_CONNECTION_LOG_LIMIT: usize = 10_000;
 const MAX_OPERATION_LOG_DAYS: usize = 60;
 /// Window/sidebar size is saved once resizing has been idle this long.

@@ -172,7 +172,10 @@ export component MainWindow inherits Window {
     // Add-script dialog working fields.
     private property <string> sd-name;
     private property <string> sd-url;
-    private property <int> sd-interval: 0;
+    private property <string> sd-interval: "0";
+    private property <bool> sd-valid-interval: root.sd-interval.is-float()
+        && root.sd-interval.to-float() >= 0 && root.sd-interval.to-float() <= 720
+        && root.sd-interval.to-float() == floor(root.sd-interval.to-float());
     // Called by the dialog's "下载并添加" to download and insert the script.
     callback add-script-submit(string, string, int);
     // Rule dialog working fields; index -1 adds a rule.
@@ -428,7 +431,7 @@ export component MainWindow inherits Window {
                 add-script => {
                     root.sd-name = "";
                     root.sd-url = "";
-                    root.sd-interval = 0;
+                    root.sd-interval = "0";
                     script-add-dialog.show();
                 }
             }
@@ -690,15 +693,40 @@ export component MainWindow inherits Window {
                 accessible-label: "脚本地址";
             }
             HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "更新间隔（小时，0 = 手动）";
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+                LineEdit {
+                    text <=> root.sd-interval;
+                    input-type: InputType.number;
+                    preferred-width: 100px;
+                    min-width: 0px;
+                    horizontal-stretch: 0;
+                    accessible-label: "脚本自动更新间隔（小时）";
+                }
+            }
+            if !root.sd-valid-interval: Text {
+                text: "请输入 0～720 的整数，0 表示手动更新。";
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
                 alignment: end;
                 spacing: 8px;
                 Button { text: "取消"; clicked => { script-add-dialog.close(); } }
                 Button {
                     text: "下载并添加";
                     primary: true;
-                    enabled: root.sd-name != "" && root.sd-url != "";
+                    enabled: root.sd-name != "" && root.sd-url != "" && root.sd-valid-interval;
                     clicked => {
-                        root.add-script-submit(root.sd-name, root.sd-url, root.sd-interval);
+                        root.add-script-submit(root.sd-name, root.sd-url, root.sd-interval.to-float());
                         script-add-dialog.close();
                     }
                 }

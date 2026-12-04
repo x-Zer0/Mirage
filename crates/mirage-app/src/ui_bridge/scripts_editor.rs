@@ -141,7 +141,7 @@ pub fn sync_status(rows: &[ScriptRowState]) {
 }
 
 /// Collect the current working copy as a `Vec<ScriptUiEntry>` for saving.
-/// Only id/name/enabled/order are collected: the URL and download state
+/// Only id/name/enabled/order are collected: the URL, interval and download state
 /// live in the store and are looked up by id during the merge.
 fn collect_entries() -> Vec<ScriptUiEntry> {
     ROWS.with(|rows| {
@@ -151,7 +151,6 @@ fn collect_entries() -> Vec<ScriptUiEntry> {
                 id: r.id.to_string(),
                 name: r.name.to_string(),
                 enabled: r.enabled,
-                interval_hours: 0,
             })
             .collect()
     })
