@@ -64,6 +64,7 @@ impl AppCore {
             tun: running.process.service().is_some(),
             user: self.user_overlay(),
             service: running.process.service(),
+            scripts: self.scripts.scripts.clone(),
         })
     }
 
@@ -138,7 +139,10 @@ impl AppCore {
                 if let Some(running) = self.running.as_mut() {
                     // Not retried until the user changes the overlay again.
                     let failed = std::mem::take(&mut running.user);
-                    self.failed_overlay = Some(failed);
+                    self.failed_overlay = Some((
+                        failed,
+                        crate::overrides::scripts::execution_key(&self.scripts),
+                    ));
                     self.view.notice = Some(Notice::error(format!(
                         "\"{name}\" 已更新，但与附加规则 / Hosts / IPv6 设置一起应用失败，                         当前不带这些设置运行，请在“规则”或“设置”页检查后重新保存：{reason}"
                     )));

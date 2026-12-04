@@ -10,6 +10,7 @@ use crate::cores::mihomo::process::{self, CoreCommand};
 use crate::cores::mihomo::service::{ServiceClient, ServiceProcess};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::domain::model::{Profile, ProfileId, RevisionId, RoutingMode, new_id};
+use crate::overrides::scripts::ScriptEntry;
 use crate::platform::windows::{process as win_process, tun as win_tun};
 use crate::storage::journal::{self, CoreJournal};
 use crate::storage::layout::Layout;
@@ -44,6 +45,8 @@ pub struct Running {
     pub policy_notes: Vec<String>,
     /// User overlay the running config was composed with.
     pub user: UserOverlay,
+    /// `(id, sha)` of the scripts that actually executed, in execution order.
+    pub scripts_key: Vec<(String, String)>,
     pub started_at: Instant,
 }
 
@@ -57,6 +60,8 @@ pub struct StartRequest {
     pub mode: Option<RoutingMode>,
     pub tun: bool,
     pub user: UserOverlay,
+    /// Global ordered override-script list snapshot at start time.
+    pub scripts: Vec<ScriptEntry>,
 }
 
 pub async fn start(req: StartRequest) -> AppResult<Running> {
@@ -77,6 +82,8 @@ pub async fn start(req: StartRequest) -> AppResult<Running> {
     let secret = random_secret()?;
 
     let raw = revisions::read_raw(&req.layout, &req.profile, &rev_id)?;
+    let scripted = pipeline::build_scripted(&req.layout, &req.scripts, &raw)?;
+    let scripts_key = scripted.executed.clone();
     let overlay = ManagedOverlay {
         mixed_port: req.mixed_port,
         allow_lan: req.allow_lan,
@@ -88,7 +95,8 @@ pub async fn start(req: StartRequest) -> AppResult<Running> {
         tun: req.tun,
         user: &req.user,
     };
-    let prepared = pipeline::prepare(&req.binary, &req.layout, &rev_id, &raw, &overlay).await?;
+    let prepared =
+        pipeline::prepare(&req.binary, &req.layout, &rev_id, &raw, &scripted, &overlay).await?;
     let run_config = req.layout.run_config();
     atomic::write(&run_config, prepared.composed.yaml.as_bytes())
         .map_err(|e| AppError::storage(STAGE, e))?;
@@ -137,6 +145,7 @@ pub async fn start(req: StartRequest) -> AppResult<Running> {
         check_lines: prepared.report.lines,
         policy_notes: prepared.composed.policy_notes,
         user: req.user,
+        scripts_key,
         started_at: Instant::now(),
     })
 }
@@ -196,6 +205,8 @@ pub struct ReloadRequest {
     pub service: Option<ServiceClient>,
     /// last_good, written back when the candidate fails (§8 step 9).
     pub fallback: Option<RevisionId>,
+    /// Global ordered override-script list snapshot at reload time.
+    pub scripts: Vec<ScriptEntry>,
 }
 
 /// An overlay `mihomo -t` already accepted on the rules page, so the hot
@@ -206,6 +217,8 @@ pub struct CheckedOverlay {
     pub revision: RevisionId,
     pub tun: bool,
     pub user: UserOverlay,
+    /// Script execution-order key that was validated alongside this overlay.
+    pub scripts_key: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -301,6 +314,7 @@ fn compose_revision(
     user: &UserOverlay,
 ) -> AppResult<Composed> {
     let raw = revisions::read_raw(&req.layout, &req.profile, rev)?;
+    let scripted = pipeline::build_scripted(&req.layout, &req.scripts, &raw)?;
     let detected = detect::detect(&raw)?;
     let overlay = ManagedOverlay {
         mixed_port: req.mixed_port,
@@ -313,7 +327,11 @@ fn compose_revision(
         tun: req.tun,
         user,
     };
-    compose::compose(&detected.text, &overlay)
+    if scripted.has_scripts() {
+        compose::compose_with_scripts(&detected.text, &scripted, &overlay)
+    } else {
+        compose::compose(&detected.text, &overlay)
+    }
 }
 
 async fn apply_revision(

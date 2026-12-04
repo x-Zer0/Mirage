@@ -60,6 +60,15 @@ impl AppCore {
             } => self.set_update_policy(&id, interval_hours, egress),
             Command::CopyProfileUrl(id) => self.copy_profile_url(&id),
             Command::UpdateGeodata => self.update_geodata(),
+            Command::SaveScripts { entries } => self.save_scripts(entries),
+            Command::RefreshScript(id) => self.refresh_script(id),
+            Command::DeleteScript(id) => self.delete_script(id),
+            Command::ViewFinalRules => self.view_final_rules(),
+            Command::AddScript {
+                name,
+                url,
+                interval_hours,
+            } => self.add_script(name, url, interval_hours),
             Command::WindowVisible(visible) => self.set_window_visible(visible),
             Command::CloseHintShown => self.close_hint_shown(),
             Command::ExportDiagnostics => self.export_diagnostics(),
@@ -133,8 +142,17 @@ impl AppCore {
                 generation,
                 attempted,
                 previous,
+                attempted_scripts_key,
+                previous_scripts_key,
                 outcome,
-            } => self.on_overlay_applied(generation, attempted, previous, outcome),
+            } => self.on_overlay_applied(
+                generation,
+                attempted,
+                previous,
+                attempted_scripts_key,
+                previous_scripts_key,
+                outcome,
+            ),
             Internal::LoggedIn {
                 provider_id,
                 result,
@@ -153,6 +171,15 @@ impl AppCore {
             }
             Internal::GeoUpdated(result) => self.on_geo_updated(result),
             Internal::DiagnosticsExported(result) => self.on_diagnostics_exported(result),
+            Internal::ScriptDownloaded {
+                existing_id,
+                name,
+                result,
+            } => self.on_script_downloaded(existing_id, name, result),
+            Internal::ScriptsApplied { generation, result } => {
+                self.on_scripts_applied(generation, result)
+            }
+            Internal::FinalRulesReady(result) => self.on_final_rules_ready(result),
         }
     }
 }

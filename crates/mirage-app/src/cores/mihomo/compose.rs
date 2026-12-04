@@ -58,6 +58,31 @@ pub struct Composed {
     pub user_notes: Vec<String>,
 }
 
+/// Pre-computed output of the script chain, to be fed into the policy/user
+/// overlay stages.  Use [`ScriptedConfig::passthrough`] when no scripts run
+/// (import, revision validation, check_candidate — identical behaviour to the
+/// original `compose`).
+pub struct ScriptedConfig {
+    /// YAML text after all enabled scripts executed (or the original text).
+    pub yaml: String,
+    /// `(script_id, content_sha)` in execution order; empty when no scripts.
+    pub executed: Vec<(String, String)>,
+}
+
+impl ScriptedConfig {
+    /// No script stage: use the original subscription text unchanged.
+    pub fn passthrough(text: &str) -> Self {
+        Self {
+            yaml: text.to_owned(),
+            executed: Vec::new(),
+        }
+    }
+
+    pub fn has_scripts(&self) -> bool {
+        !self.executed.is_empty()
+    }
+}
+
 pub fn compose(text: &str, overlay: &ManagedOverlay<'_>) -> AppResult<Composed> {
     let before = summarize(&parse(text)?);
     let (yaml, mut policy_notes) = mirage_ipc::policy::apply(
@@ -81,6 +106,45 @@ pub fn compose(text: &str, overlay: &ManagedOverlay<'_>) -> AppResult<Composed> 
     if summary != before {
         return Err(AppError::internal(STAGE, "合成前后摘要不一致"));
     }
+    let (yaml, user_notes) = apply_user(yaml, root, overlay.user)?;
+    policy_notes.extend(user_notes.iter().cloned());
+    Ok(Composed {
+        yaml,
+        summary,
+        policy_notes,
+        user_notes,
+    })
+}
+
+/// Composition for script-transformed configs (routing-override-subscriptions
+/// .md §3/§6.3).  `text` is the ORIGINAL subscription text (unused after script
+/// execution but kept for the caller's reference); `scripted` holds the
+/// already-executed script chain's YAML output.  That output feeds
+/// `policy::apply` and `apply_user` exactly as the passthrough case would,
+/// except the count-consistency assertion is intentionally absent: a full-
+/// rebuild script legitimately changes proxy/group/rule counts, and correctness
+/// is judged by `mihomo -t` on the final composed YAML.
+pub fn compose_with_scripts(
+    _text: &str,
+    scripted: &ScriptedConfig,
+    overlay: &ManagedOverlay<'_>,
+) -> AppResult<Composed> {
+    let (yaml, mut policy_notes) = mirage_ipc::policy::apply(
+        &scripted.yaml,
+        &mirage_ipc::ManagedOverlay {
+            mixed_port: overlay.mixed_port,
+            allow_lan: overlay.allow_lan,
+            controller: overlay.controller,
+            secret: overlay.secret,
+            log_level: overlay.log_level,
+            mode: overlay.mode.map(RoutingMode::as_str),
+            tun: overlay.tun.then(Default::default),
+            profile_id: overlay.profile_id,
+        },
+    )
+    .map_err(|e| AppError::new(AppErrorKind::PolicyRejected, STAGE, e))?;
+    let root = parse(&yaml)?;
+    let summary = summarize(&root);
     let (yaml, user_notes) = apply_user(yaml, root, overlay.user)?;
     policy_notes.extend(user_notes.iter().cloned());
     Ok(Composed {

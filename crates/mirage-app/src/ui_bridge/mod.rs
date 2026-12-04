@@ -5,6 +5,7 @@ mod lifecycle;
 mod loopback_editor;
 mod models;
 mod rules_editor;
+mod scripts_editor;
 mod updates;
 mod window;
 

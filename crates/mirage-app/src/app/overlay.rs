@@ -29,11 +29,15 @@ impl AppCore {
     /// reload started now or will follow the one in flight.
     pub(super) fn sync_user_overlay(&mut self) -> bool {
         let wanted = self.user_overlay();
+        let wanted_scripts_key = crate::overrides::scripts::execution_key(&self.scripts);
         let Some(running) = &self.running else {
             // A start in flight composes the saved overlay itself.
             return false;
         };
-        if running.user == wanted || self.failed_overlay.as_ref() == Some(&wanted) {
+        if running.user == wanted && running.scripts_key == wanted_scripts_key {
+            return false;
+        }
+        if self.failed_overlay.as_ref() == Some(&(wanted.clone(), wanted_scripts_key.clone())) {
             return false;
         }
         if self.view.runtime != RuntimeStatus::Running {
@@ -55,13 +59,16 @@ impl AppCore {
             return false;
         };
         let previous = std::mem::replace(&mut running.user, req.user.clone());
+        let previous_scripts_key =
+            std::mem::replace(&mut running.scripts_key, wanted_scripts_key.clone());
         let attempted = req.user.clone();
-        // The rules page already ran `-t` on exactly this overlay (§1.3).
+        // The rules page already ran `-t` on exactly this overlay + scripts (§1.3).
         let checked = self.checked_overlay.take().is_some_and(|c| {
             c.profile_id == profile_id
                 && c.revision == req.candidate
                 && c.tun == req.tun
                 && c.user == attempted
+                && c.scripts_key == wanted_scripts_key
         });
         let generation = self.generation;
         self.reset_delay_tests();
@@ -73,6 +80,8 @@ impl AppCore {
                 generation,
                 attempted,
                 previous: previous.clone(),
+                attempted_scripts_key: wanted_scripts_key,
+                previous_scripts_key,
                 outcome: runtime::reapply(req, binary, previous, checked).await,
             }
         });
@@ -84,6 +93,8 @@ impl AppCore {
         generation: u64,
         attempted: UserOverlay,
         previous: UserOverlay,
+        attempted_scripts_key: Vec<(String, String)>,
+        previous_scripts_key: Vec<(String, String)>,
         outcome: OverlayOutcome,
     ) {
         if generation != self.generation {
@@ -99,7 +110,8 @@ impl AppCore {
             .map(|r| self.profile_log_name(&r.profile_id))
             .unwrap_or_default();
         // Named after what changed, so a rules page save is not reported as settings.
-        let label = changed_label(&attempted, &previous);
+        let scripts_changed = attempted_scripts_key != previous_scripts_key;
+        let label = changed_label(&attempted, &previous, scripts_changed);
         let action = format!("应用{label}");
         let (reason, restart) = match outcome {
             OverlayOutcome::Applied => {
@@ -122,6 +134,7 @@ impl AppCore {
         };
         if let Some(running) = self.running.as_mut() {
             running.user = previous.clone();
+            running.scripts_key = previous_scripts_key.clone();
         }
         // Restore the settings this attempt changed unless the user already
         // changed them again. Saved override files stay; the core keeps
@@ -140,17 +153,18 @@ impl AppCore {
             self.refresh_settings_view();
             self.view.settings.revision += 1;
         }
-        let restored = self.user_overlay() == previous;
+        let restored = self.user_overlay() == previous
+            && crate::overrides::scripts::execution_key(&self.scripts) == previous_scripts_key;
         if !restored {
-            // Not retried until the user changes something again; a newer
-            // overlay saved meanwhile is tried by `finish_overlay_reload`.
-            self.failed_overlay = Some(attempted);
+            // Not retried until the saved overlay or scripts change again; a newer
+            // save meanwhile is tried by `finish_overlay_reload`.
+            self.failed_overlay = Some((attempted, attempted_scripts_key));
         }
         let tail = match (restored, restart) {
             (true, false) => "已恢复原设置",
             (true, true) => "已恢复原设置，正在重启内核",
-            (false, false) => "运行中的内核仍使用原 Hosts / 规则，请检查后重新保存",
-            (false, true) => "已保存的 Hosts / 规则未生效，正在重启内核",
+            (false, false) => "运行中的内核仍使用原 Hosts、规则或脚本，请检查后重新保存",
+            (false, true) => "已保存的 Hosts、规则或脚本未生效，正在重启内核",
         };
         self.record_operation(&action, &name, "手动", "失败", &format!("{reason}；{tail}"));
         self.view.notice = Some(Notice::error(format!("{reason}；{tail}")));
@@ -183,7 +197,7 @@ impl AppCore {
 }
 
 /// "设置" (IPv6 / unified delay), "附加规则", "Hosts", joined by what differs.
-fn changed_label(attempted: &UserOverlay, previous: &UserOverlay) -> String {
+fn changed_label(attempted: &UserOverlay, previous: &UserOverlay, scripts_changed: bool) -> String {
     let mut parts = Vec::new();
     if (attempted.ipv6, attempted.unified_delay) != (previous.ipv6, previous.unified_delay) {
         parts.push("设置");
@@ -193,6 +207,9 @@ fn changed_label(attempted: &UserOverlay, previous: &UserOverlay) -> String {
     }
     if attempted.hosts != previous.hosts {
         parts.push("Hosts");
+    }
+    if scripts_changed {
+        parts.push("覆写脚本");
     }
     if parts.is_empty() {
         parts.push("设置");

@@ -2,12 +2,15 @@
 
 use crate::cores::mihomo::binary::CoreBinary;
 use crate::cores::mihomo::check::{self, CheckReport};
-use crate::cores::mihomo::compose::{self, Composed, ManagedOverlay, OVERLAY_VERSION, UserOverlay};
+use crate::cores::mihomo::compose::{
+    self, Composed, ManagedOverlay, OVERLAY_VERSION, ScriptedConfig, UserOverlay,
+};
 use crate::domain::error::AppResult;
 use crate::domain::model::{
     ConfigFormat, ConfigRevision, DownloadFormat, EgressPolicy, Profile, ProfileId, RevisionId,
     Validity, new_id, now,
 };
+use crate::overrides::scripts::ScriptEntry;
 use crate::storage::layout::Layout;
 use crate::subscriptions::fetch::{self, Descriptor};
 use crate::subscriptions::userinfo::SubscriptionMeta;
@@ -26,10 +29,15 @@ pub async fn prepare(
     layout: &Layout,
     check_id: &str,
     raw: &[u8],
+    scripted: &ScriptedConfig,
     overlay: &ManagedOverlay<'_>,
 ) -> AppResult<Prepared> {
     let detected = detect::detect(raw)?;
-    let composed = compose::compose(&detected.text, overlay)?;
+    let composed = if scripted.has_scripts() {
+        compose::compose_with_scripts(&detected.text, scripted, overlay)?
+    } else {
+        compose::compose(&detected.text, overlay)?
+    };
     let report = check::check(binary, layout, &check_id.to_owned(), &composed.yaml).await?;
     Ok(Prepared {
         format: detected.format,
@@ -47,6 +55,8 @@ pub struct OverlayCheck {
     pub mixed_port: u16,
     pub tun: bool,
     pub user: UserOverlay,
+    /// Current global script list (enabled scripts are part of the composition).
+    pub scripts: Vec<ScriptEntry>,
 }
 
 /// Iteration 2 §1.3 step 2: compose the active revision with the new
@@ -54,6 +64,7 @@ pub struct OverlayCheck {
 /// Returns the user overlay's notes (skipped rules etc.).
 pub async fn check_overlay(req: OverlayCheck) -> AppResult<Vec<String>> {
     let raw = revisions::read_raw(&req.layout, &req.profile, &req.revision)?;
+    let scripted = build_scripted(&req.layout, &req.scripts, &raw)?;
     let secret = super::runtime::random_secret()?;
     let overlay = ManagedOverlay {
         mixed_port: req.mixed_port,
@@ -66,9 +77,16 @@ pub async fn check_overlay(req: OverlayCheck) -> AppResult<Vec<String>> {
         tun: req.tun,
         user: &req.user,
     };
-    prepare(&req.binary, &req.layout, &new_id(), &raw, &overlay)
-        .await
-        .map(|p| p.composed.user_notes)
+    prepare(
+        &req.binary,
+        &req.layout,
+        &new_id(),
+        &raw,
+        &scripted,
+        &overlay,
+    )
+    .await
+    .map(|p| p.composed.user_notes)
 }
 
 pub struct ImportOutcome {
@@ -113,6 +131,8 @@ pub async fn import_raw(
 }
 
 /// prepare() with a throw-away controller, producing a Valid revision record.
+/// NOTE: revision validation never applies scripts — a broken script must not
+/// mark a subscription revision Invalid.  Scripts only affect runtime composition.
 async fn check_candidate(
     binary: &CoreBinary,
     layout: &Layout,
@@ -134,7 +154,15 @@ async fn check_candidate(
         // The revision is judged on its own; user overrides apply at run time.
         user: &UserOverlay::default(),
     };
-    let prepared = prepare(binary, layout, rev_id, raw, &overlay).await?;
+    let prepared = prepare(
+        binary,
+        layout,
+        rev_id,
+        raw,
+        &ScriptedConfig::passthrough(""),
+        &overlay,
+    )
+    .await?;
     let revision = ConfigRevision {
         id: rev_id.clone(),
         raw_sha256: revisions::sha256_hex(raw),
@@ -297,4 +325,35 @@ async fn download(req: &RemoteFetch) -> AppResult<fetch::Downloaded> {
     let mut downloaded = fetch::download(&req.desc, req.egress, req.core_port).await?;
     downloaded.raw = crate::providers::decode_subscription(req.desc.format, downloaded.raw)?;
     Ok(downloaded)
+}
+
+/// Run the script chain over the raw subscription bytes and produce the
+/// `ScriptedConfig` for `prepare` / `compose_with_scripts`.  Content detection
+/// runs first so a non-YAML body fails before any JS executes.  Synchronous:
+/// scripts execute on the caller's task (bounded by the engine's time limit).
+pub fn build_scripted(
+    layout: &Layout,
+    scripts: &[ScriptEntry],
+    raw: &[u8],
+) -> AppResult<ScriptedConfig> {
+    if scripts.iter().all(|s| !s.enabled) {
+        return Ok(ScriptedConfig::passthrough(""));
+    }
+    let detected = detect::detect(raw)?;
+    let chain = crate::scripts::run_chain(&crate::scripts::ChainInput {
+        original_yaml: &detected.text,
+        scripts,
+        layout,
+    })
+    .map_err(|e| {
+        crate::domain::error::AppError::new(
+            crate::domain::error::AppErrorKind::ScriptFailed,
+            "scripts.chain",
+            e.user_message(),
+        )
+    })?;
+    Ok(ScriptedConfig {
+        yaml: chain.yaml,
+        executed: chain.executed,
+    })
 }

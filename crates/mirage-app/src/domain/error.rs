@@ -37,6 +37,8 @@ pub enum AppErrorKind {
     ServiceUnavailable,
     CoreNotReady,
     SysProxyConflict,
+    /// Override-script execution failed (download, JS run, output check).
+    ScriptFailed,
     Storage,
     Cancelled,
     Internal,
@@ -68,6 +70,7 @@ impl AppErrorKind {
             Self::ServiceUnavailable => "TUN 辅助服务不可用",
             Self::CoreNotReady => "内核未就绪",
             Self::SysProxyConflict => "系统代理设置失败",
+            Self::ScriptFailed => "覆写脚本执行失败",
             Self::Storage => "存储错误",
             Self::Cancelled => "已取消",
             Self::Internal => "内部错误",

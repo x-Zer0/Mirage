@@ -69,6 +69,10 @@ impl AppCore {
             view.notice = Some(error_notice(&e));
             Default::default()
         });
+        let scripts = crate::overrides::scripts::load(&layout).unwrap_or_else(|e| {
+            view.notice = Some(error_notice(&e));
+            Default::default()
+        });
         Self {
             layout,
             state_tx,
@@ -102,6 +106,10 @@ impl AppCore {
             update_operations: HashMap::new(),
             hosts,
             rules,
+            scripts,
+            scripts_revision: 0,
+            scripts_applying: false,
+            scripts_fetching: HashSet::new(),
             failed_overlay: None,
             checked_overlay: None,
             startup_accounts_pending: false,

@@ -14,6 +14,21 @@ export struct RuleRow {
     no-resolve: bool,
 }
 
+/// One entry in the override-script list.
+export struct ScriptRow {
+    id: string,
+    priority: int,
+    enabled: bool,
+    name: string,
+    /// Host part of the URL — never the full URL (privacy).
+    url-host: string,
+    /// "已应用" / "已停用" / "正在刷新…" / "失败：<reason>"
+    status: string,
+    /// 0 neutral, 1 ok (applied), 2 error.
+    status-level: int,
+    fetching: bool,
+}
+
 // Extra rules tab (iteration 2 §3). The working list lives in Rust on the
 // UI thread; edits reach the core only on "保存".
 component RulesTab inherits VerticalLayout {
@@ -331,6 +346,165 @@ component HostsTab inherits VerticalLayout {
     }
 }
 
+// Scripts tab (routing-override-subscriptions.md): global ordered override-
+// script list shared across all subscriptions.
+component ScriptsTab inherits VerticalLayout {
+    in property <[ScriptRow]> rows;
+    in property <bool> saving;
+    // Bumped from outside when the saved list changes; resets the draft.
+    in property <int> revision;
+    callback add-script();
+    callback toggle-script(string, bool);
+    callback move-script(string, int);  // id, delta (-1 up / +1 down)
+    callback refresh-script(string);
+    callback delete-script(string);
+    callback view-final-rules();
+    // "保存并应用" collects the working draft from the bridge and sends it.
+    callback save-scripts();
+
+    min-height: 0px;
+    spacing: 12px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        vertical-stretch: 0;
+        HorizontalLayout {
+            alignment: start;
+            horizontal-stretch: 1;
+            Text {
+                text: "分流覆写脚本订阅";
+                font-size: 15px;
+                font-weight: 700;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+        }
+        Button {
+            text: "添加脚本";
+            icon: @image-url("../../assets/icons/lucide/plus.svg");
+            colorize-icon: true;
+            horizontal-stretch: 0;
+            enabled: !root.saving;
+            clicked => { root.add-script(); }
+        }
+    }
+    Text {
+        text: "适用范围：全部配置。所有订阅共用此脚本列表，优先级从上到下依次降低（排第 1 位的脚本最后执行、拥有最终修改权）。";
+        color: Theme.text-muted;
+        font-size: 12px;
+        wrap: word-wrap;
+        vertical-stretch: 0;
+    }
+    if root.rows.length == 0: Text {
+        text: "暂无覆写脚本。点击右上角“添加脚本”输入名称和脚本地址。";
+        color: Theme.text-muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        vertical-stretch: 1;
+    }
+    if root.rows.length > 0: ListView {
+        vertical-stretch: 1;
+        min-height: 120px;
+        for row[i] in root.rows: Rectangle {
+            height: 48px;
+            HorizontalLayout {
+                x: 8px;
+                width: parent.width - 16px;
+                spacing: 6px;
+                Text {
+                    text: row.priority;
+                    width: 24px;
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                CheckBox {
+                    checked: row.enabled;
+                    width: 24px;
+                    horizontal-stretch: 0;
+                    toggled => { root.toggle-script(row.id, self.checked); }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    alignment: center;
+                    Text {
+                        text: row.name;
+                        color: row.enabled ? Theme.text : Theme.text-muted;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: row.url-host;
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+                Text {
+                    text: row.status;
+                    color: row.status-level == 2 ? Theme.danger : row.status-level == 1 ? Theme.text : Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    width: 120px;
+                    overflow: elide;
+                }
+                IconButton {
+                    y: 10px;
+                    icon: @image-url("../../assets/icons/lucide/arrow-up.svg");
+                    label: "上移";
+                    enabled: i > 0 && !root.saving;
+                    clicked => { root.move-script(row.id, -1); }
+                }
+                IconButton {
+                    y: 10px;
+                    icon: @image-url("../../assets/icons/lucide/arrow-down.svg");
+                    label: "下移";
+                    enabled: i < root.rows.length - 1 && !root.saving;
+                    clicked => { root.move-script(row.id, 1); }
+                }
+                IconButton {
+                    y: 10px;
+                    icon: @image-url("../../assets/icons/lucide/refresh-cw.svg");
+                    label: "刷新";
+                    enabled: !row.fetching && !root.saving;
+                    clicked => { root.refresh-script(row.id); }
+                }
+                IconButton {
+                    y: 10px;
+                    icon: @image-url("../../assets/icons/lucide/trash-2.svg");
+                    label: "删除";
+                    enabled: !root.saving;
+                    clicked => { root.delete-script(row.id); }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        vertical-stretch: 0;
+        Button {
+            text: "查看最终规则";
+            enabled: !root.saving;
+            clicked => { root.view-final-rules(); }
+        }
+        Button {
+            text: root.saving ? "正在校验…" : "保存并应用";
+            primary: true;
+            enabled: !root.saving;
+            icon: @image-url("../../assets/icons/lucide/check.svg");
+            colorize-icon: true;
+            clicked => { root.save-scripts(); }  // Bridge serialises draft.
+        }
+    }
+}
+
 // Rules page (iteration 2 §0): extra rules and hosts, one global set each.
 export component RulesPage inherits VerticalLayout {
     in-out property <int> tab;
@@ -360,6 +534,17 @@ export component RulesPage inherits VerticalLayout {
     in-out property <bool> hosts-edit-enabled;
     in-out property <string> hosts-edit-text;
     callback save-hosts(bool, string);
+    // --- Override-script tab ---
+    in property <[ScriptRow]> script-rows;
+    in property <bool> scripts-saving;
+    in property <int> scripts-revision;
+    callback add-script();
+    callback toggle-script(string, bool);
+    callback move-script(string, int);
+    callback refresh-script(string);
+    callback delete-script(string);
+    callback view-final-rules();
+    callback save-scripts();
 
     min-width: 0px;
     min-height: 0px;
@@ -371,6 +556,7 @@ export component RulesPage inherits VerticalLayout {
         vertical-stretch: 0;
         Button { text: "附加规则"; primary: root.tab == 0; clicked => { root.tab = 0; } }
         Button { text: "追加 Hosts"; primary: root.tab == 1; clicked => { root.tab = 1; } }
+        Button { text: "覆写脚本"; primary: root.tab == 2; clicked => { root.tab = 2; } }
     }
     if root.tab == 0: RulesTab {
         vertical-stretch: 1;
@@ -403,5 +589,18 @@ export component RulesPage inherits VerticalLayout {
         errors: root.hosts-errors;
         saving: root.hosts-saving;
         save(enabled, text) => { root.save-hosts(enabled, text); }
+    }
+    if root.tab == 2: ScriptsTab {
+        vertical-stretch: 1;
+        rows: root.script-rows;
+        saving: root.scripts-saving;
+        revision: root.scripts-revision;
+        add-script => { root.add-script(); }
+        toggle-script(id, on) => { root.toggle-script(id, on); }
+        move-script(id, d) => { root.move-script(id, d); }
+        refresh-script(id) => { root.refresh-script(id); }
+        delete-script(id) => { root.delete-script(id); }
+        view-final-rules => { root.view-final-rules(); }
+        save-scripts => { root.save-scripts(); }
     }
 }

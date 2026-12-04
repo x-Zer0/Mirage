@@ -43,6 +43,10 @@ bytes.workspace = true
 # Shared with `mirage-svc`: one implementation of §9.3–§9.6 and the pipe
 # protocol, so the app and the SYSTEM service cannot drift apart (§11.7).
 mirage-ipc.workspace = true
+# JS override-script engine (docs/routing-override-subscriptions.md §6.2):
+# bundled QuickJS C, no loader/module features — scripts are single-file
+# `main(config)` functions.
+rquickjs.workspace = true
 
 [dependencies.windows]
 workspace = true

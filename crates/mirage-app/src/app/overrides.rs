@@ -94,11 +94,13 @@ impl AppCore {
             return;
         };
         self.override_view(kind).saving = true;
+        let scripts_key = crate::overrides::scripts::execution_key(&self.scripts);
         let checked = CheckedOverlay {
             profile_id: check.profile.id.clone(),
             revision: check.revision.clone(),
             tun: check.tun,
             user: check.user.clone(),
+            scripts_key,
         };
         self.spawn(async move {
             Internal::OverrideChecked {
@@ -271,6 +273,7 @@ impl AppCore {
             mixed_port: self.settings.mixed_port,
             tun: self.view.tun_wanted,
             user,
+            scripts: self.scripts.scripts.clone(),
         })
     }
 }

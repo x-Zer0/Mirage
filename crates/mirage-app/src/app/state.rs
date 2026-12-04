@@ -212,6 +212,7 @@ pub fn stage_label(stage: &str) -> &'static str {
         "app.updates" => "订阅更新",
         "platform.secret" => "凭据存储",
         "app.settings" => "设置",
+        "scripts" | "scripts.engine" | "scripts.chain" => "覆写脚本",
         _ => "",
     }
 }
@@ -260,6 +261,31 @@ pub struct OverrideView {
     pub notes: Vec<String>,
     /// Kernel check of a save in flight.
     pub saving: bool,
+}
+
+/// Override-script list state pushed to the rules page's third tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRowState {
+    pub id: String,
+    pub priority: i32,
+    pub name: String,
+    /// Host part of the URL; never the full URL.
+    pub url_host: String,
+    pub enabled: bool,
+    /// "已应用" / "已停用" / "正在刷新…" / "失败：<reason>" etc.
+    pub status: String,
+    /// 0 neutral, 1 ok, 2 error.
+    pub status_level: i32,
+    pub fetching: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptsView {
+    pub rows: Vec<ScriptRowState>,
+    /// Save+apply in flight.
+    pub saving: bool,
+    /// Bumped on every list change, so the page can reset its draft.
+    pub revision: u64,
 }
 
 /// Bytes per second from `/traffic` (§6.5 `Event::Traffic`).
@@ -321,6 +347,7 @@ pub struct AppStateView {
     pub settings: SettingsView,
     pub rules: OverrideView,
     pub hosts: OverrideView,
+    pub scripts: ScriptsView,
     pub loopback: LoopbackView,
     pub geo_updating: bool,
     /// A diagnostics bundle is being collected or saved (§18).

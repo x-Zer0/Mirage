@@ -2,3 +2,4 @@
 //! the run-time user overlay.
 pub mod hosts;
 pub mod rules;
+pub mod scripts;

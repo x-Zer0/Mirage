@@ -76,6 +76,7 @@ impl AppCore {
             mode: self.settings.routing_mode,
             tun: self.view.tun_wanted,
             user: self.user_overlay(),
+            scripts: self.scripts.scripts.clone(),
         };
         self.spawn(async move {
             if let Some(previous) = previous {

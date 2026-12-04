@@ -48,6 +48,7 @@ impl Layout {
             &self.core_run_dir(),
             &self.core_home.join("logs"),
             &self.overrides_dir(),
+            &self.scripts_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
         }
@@ -69,6 +70,25 @@ impl Layout {
 
     pub fn hosts_file(&self) -> PathBuf {
         self.overrides_dir().join("hosts.txt")
+    }
+
+    /// Global ordered override-script list (routing-override-subscriptions.md §6.1).
+    pub fn scripts_file(&self) -> PathBuf {
+        self.overrides_dir().join("scripts.json")
+    }
+
+    /// Cached script bodies, one `<id>.js` per entry.
+    pub fn scripts_dir(&self) -> PathBuf {
+        self.overrides_dir().join("scripts")
+    }
+
+    pub fn script_file(&self, id: &str) -> PathBuf {
+        // Same traversal guard as `profile_dir`.
+        if id.contains("..") || id.contains('/') || id.contains('\\') {
+            tracing::warn!(id, "script_file rejected (invalid id)");
+            return self.scripts_dir().join("invalid.js");
+        }
+        self.scripts_dir().join(format!("{id}.js"))
     }
 
     pub fn operation_logs_dir(&self) -> PathBuf {

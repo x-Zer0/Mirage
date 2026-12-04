@@ -41,6 +41,7 @@ embed-resource = "=3.0.12"
 resvg = { version = "=0.48.1", default-features = false }
 image = { version = "=0.25.10", default-features = false }
 windows = "=0.62.2"
+rquickjs = { version = "=0.15.0", default-features = false }
 
 [profile.release]
 lto = "thin"

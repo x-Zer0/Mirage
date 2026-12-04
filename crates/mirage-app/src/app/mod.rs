@@ -22,6 +22,7 @@ mod profiles;
 pub mod recovery;
 mod reload;
 mod runtime;
+mod script_actions;
 mod session;
 pub mod settings;
 pub mod state;
@@ -97,8 +98,20 @@ struct AppCore {
     hosts: crate::overrides::hosts::Hosts,
     /// `overrides/rules.yaml` as saved (iteration 2 §3).
     rules: crate::overrides::rules::Rules,
-    /// Overlay whose hot reload just failed; not retried until the settings change.
-    failed_overlay: Option<crate::cores::mihomo::compose::UserOverlay>,
+    /// `overrides/scripts.json` as saved: the global ordered override-script
+    /// list (routing-override-subscriptions.md §6.1).
+    scripts: crate::overrides::scripts::ScriptsFile,
+    /// Script list version, bumped on every change so the UI reloads rows.
+    scripts_revision: u64,
+    /// Set while a save+apply of the script list is in flight.
+    scripts_applying: bool,
+    /// Script ids with a download/refresh in flight.
+    scripts_fetching: HashSet<crate::overrides::scripts::ScriptId>,
+    /// Overlay and script key of the last failed reload; not retried until either changes.
+    failed_overlay: Option<(
+        crate::cores::mihomo::compose::UserOverlay,
+        Vec<(String, String)>,
+    )>,
     /// Overlay the rules page just checked with `-t`; spares the reload a second check.
     checked_overlay: Option<runtime::CheckedOverlay>,
     internal_tx: mpsc::UnboundedSender<Internal>,

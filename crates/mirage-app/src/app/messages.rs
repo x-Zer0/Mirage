@@ -73,6 +73,26 @@ pub enum Command {
     /// Copies a URL subscription's link to the clipboard on user request.
     CopyProfileUrl(String),
     UpdateGeodata,
+    // --- Override-script commands (routing-override-subscriptions.md) ---
+    /// Add a new script: download body → validate → save → insert at top.
+    AddScript {
+        name: String,
+        url: String,
+        /// 0 = manual refresh only.
+        interval_hours: u32,
+    },
+    /// "保存并应用": save the full ordered script list and compose against the
+    /// running config.  `entries` is the UI's draft (index 0 = highest priority).
+    SaveScripts {
+        entries: Vec<crate::overrides::scripts::ScriptUiEntry>,
+    },
+    /// Re-download one script's body, keeping its position and enabled state.
+    RefreshScript(String),
+    /// Remove a script and its cached body, then recompose if connected.
+    DeleteScript(String),
+    /// "查看最终规则": compose the active revision with scripts and return the
+    /// final rules list as a notification text.  Fire-and-forget UI action.
+    ViewFinalRules,
     /// Traffic redraws follow visibility; connection collection stays active.
     WindowVisible(bool),
     CloseHintShown,
@@ -137,6 +157,10 @@ pub(super) enum Internal {
         generation: u64,
         attempted: crate::cores::mihomo::compose::UserOverlay,
         previous: crate::cores::mihomo::compose::UserOverlay,
+        /// `(id, sha)` execution key of the scripts the reload composed with.
+        attempted_scripts_key: Vec<(String, String)>,
+        /// Key the core ran before the attempt; restored when the attempt fails.
+        previous_scripts_key: Vec<(String, String)>,
         outcome: runtime::OverlayOutcome,
     },
     LoggedIn {
@@ -158,4 +182,16 @@ pub(super) enum Internal {
     GeoUpdated(Result<(), AppError>),
     /// Diagnostics bundle written (or the user cancelled the save dialog).
     DiagnosticsExported(Result<Option<diagnostics::Bundle>, AppError>),
+    // --- Override-script completions ---
+    ScriptDownloaded {
+        /// None = new entry; Some(id) = refresh of an existing one.
+        existing_id: Option<crate::overrides::scripts::ScriptId>,
+        name: String,
+        result: Result<crate::overrides::scripts::ScriptEntry, AppError>,
+    },
+    ScriptsApplied {
+        generation: u64,
+        result: Result<(), AppError>,
+    },
+    FinalRulesReady(Result<String, AppError>),
 }

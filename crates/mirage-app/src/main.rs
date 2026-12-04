@@ -8,6 +8,7 @@ mod net;
 mod overrides;
 mod platform;
 mod providers;
+mod scripts;
 mod storage;
 mod subscriptions;
 mod ui_bridge;

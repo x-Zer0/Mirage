@@ -13,10 +13,10 @@ import { Overlay } from "components/overlay.slint";
 import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { LogsPage, ConnectionRow, OperationRow } from "pages/logs.slint";
-import { RulesPage, RuleRow } from "pages/rules.slint";
+import { RulesPage, RuleRow, ScriptRow } from "pages/rules.slint";
 import { LoopbackPanel, LoopbackRow } from "pages/loopback.slint";
 
-export { ProfileRow, GroupRow, NodeRow, AccountRow, ConnectionRow, OperationRow }
+export { ProfileRow, GroupRow, NodeRow, AccountRow, ConnectionRow, OperationRow, ScriptRow }
 
 export enum TrayState { idle, connected, starting, stopping, restarting, error }
 
@@ -156,6 +156,23 @@ export component MainWindow inherits Window {
     callback rules-from-yaml(string) -> string;
     callback rules-reset();
     callback save-rules(bool, bool, string);
+    // Script override properties and callbacks.
+    in property <[ScriptRow]> script-rows;
+    in property <bool> scripts-saving;
+    in property <int> scripts-revision;
+    callback add-script();
+    callback save-scripts();           // Bridge serialises the draft list
+    callback refresh-script(string);   // id
+    callback delete-script(string);    // id
+    callback toggle-script(string, bool);  // id, enabled
+    callback move-script(string, int);     // id, delta (-1 up / +1 down)
+    callback view-final-rules();
+    // Add-script dialog working fields.
+    private property <string> sd-name;
+    private property <string> sd-url;
+    private property <int> sd-interval: 0;
+    // Called by the dialog's "下载并添加" to download and insert the script.
+    callback add-script-submit(string, string, int);
     // Rule dialog working fields; index -1 adds a rule.
     private property <int> rd-index: -1;
     private property <int> rd-kind: 1;
@@ -397,6 +414,21 @@ export component MainWindow inherits Window {
                 rules-from-yaml(text) => { return root.rules-from-yaml(text); }
                 rules-reset => { root.rules-reset(); }
                 save-rules(enabled, yaml-mode, text) => { root.save-rules(enabled, yaml-mode, text); }
+                script-rows: root.script-rows;
+                scripts-saving: root.scripts-saving;
+                scripts-revision: root.scripts-revision;
+                save-scripts => { root.save-scripts(); }
+                refresh-script(id) => { root.refresh-script(id); }
+                delete-script(id) => { root.delete-script(id); }
+                view-final-rules => { root.view-final-rules(); }
+                toggle-script(id, on) => { root.toggle-script(id, on); }
+                move-script(id, d) => { root.move-script(id, d); }
+                add-script => {
+                    root.sd-name = "";
+                    root.sd-url = "";
+                    root.sd-interval = 0;
+                    script-add-dialog.show();
+                }
             }
             if root.page == 4: SettingsPage {
                 vertical-stretch: 1;
@@ -606,6 +638,46 @@ export component MainWindow inherits Window {
                 clicked => {
                     root.rule-delete(root.rule-delete-index);
                     rule-delete-dialog.close();
+                }
+            }
+        }
+    }
+    script-add-dialog := Overlay {
+        width: root.width;
+        height: root.height;
+        title: "添加覆写脚本";
+        panel-width: 440px;
+        show-close: false;
+        VerticalLayout {
+            spacing: 12px;
+            Text {
+                text: "输入脚本名称与直链地址。脚本需为 JavaScript 文件，定义 main(config) 函数并返回配置对象；下载成功后自动插入列表顶部并默认启用。";
+                color: Theme.text-muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            LineEdit {
+                text <=> root.sd-name;
+                placeholder-text: "脚本名称，如 MyClash 全量版";
+                accessible-label: "脚本名称";
+            }
+            LineEdit {
+                text <=> root.sd-url;
+                placeholder-text: "https://…/script.js（raw 直链）";
+                accessible-label: "脚本地址";
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button { text: "取消"; clicked => { script-add-dialog.close(); } }
+                Button {
+                    text: "下载并添加";
+                    primary: true;
+                    enabled: root.sd-name != "" && root.sd-url != "";
+                    clicked => {
+                        root.add-script-submit(root.sd-name, root.sd-url, root.sd-interval);
+                        script-add-dialog.close();
+                    }
                 }
             }
         }
