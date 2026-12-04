@@ -52,6 +52,7 @@ rquickjs.workspace = true
 workspace = true
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -79,6 +80,8 @@ features = [
 
 [build-dependencies]
 slint-build.workspace = true
+# Reuse the compiler's pinned Fluent widgets while replacing only their palette.
+i-slint-compiler = "=1.18.1"
 embed-manifest.workspace = true
 embed-resource.workspace = true
 # Reuse the SVG/image stack already used by Slint to generate Windows icon sizes.

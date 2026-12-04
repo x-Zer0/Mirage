@@ -5,7 +5,7 @@ use super::{
 };
 use crate::storage::{
     layout::Layout,
-    meta::{self, SettingsFile, UiGeometry},
+    meta::{self, SettingsFile, ThemeMode, UiGeometry},
 };
 use std::{sync::Arc, thread::JoinHandle, time::Duration};
 use tokio::sync::{mpsc, watch};
@@ -16,6 +16,7 @@ const SESSION_END_WAIT: Duration = Duration::from_secs(5);
 
 pub struct CoreHandle {
     initial_ui_geometry: UiGeometry,
+    initial_theme_mode: ThemeMode,
     tx: mpsc::Sender<Command>,
     state: watch::Receiver<Arc<AppStateView>>,
     thread: JoinHandle<()>,
@@ -24,6 +25,10 @@ pub struct CoreHandle {
 impl CoreHandle {
     pub fn initial_ui_geometry(&self) -> UiGeometry {
         self.initial_ui_geometry
+    }
+
+    pub fn initial_theme_mode(&self) -> ThemeMode {
+        self.initial_theme_mode
     }
 
     pub fn sender(&self) -> mpsc::Sender<Command> {
@@ -81,8 +86,11 @@ pub fn spawn(layout: Layout, startup_notice: Option<String>) -> std::io::Result<
         .map(|s| s.ui_geometry)
         .unwrap_or_default()
         .normalized();
+    let initial_theme_mode = settings.as_ref().map(|s| s.theme_mode).unwrap_or_default();
     let (tx, rx) = mpsc::channel(COMMAND_QUEUE);
-    let (state_tx, state_rx) = watch::channel(Arc::new(AppStateView::default()));
+    let mut initial_state = AppStateView::default();
+    initial_state.settings.theme_mode = initial_theme_mode;
+    let (state_tx, state_rx) = watch::channel(Arc::new(initial_state));
     let thread = std::thread::Builder::new()
         .name("mirage-core".into())
         .spawn(move || {
@@ -95,6 +103,7 @@ pub fn spawn(layout: Layout, startup_notice: Option<String>) -> std::io::Result<
         })?;
     Ok(CoreHandle {
         initial_ui_geometry,
+        initial_theme_mode,
         tx,
         state: state_rx,
         thread,

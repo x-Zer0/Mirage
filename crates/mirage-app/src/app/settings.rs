@@ -51,6 +51,7 @@ impl AppCore {
     pub(super) fn refresh_settings_view(&mut self) {
         let s = &self.settings;
         self.view.settings = SettingsView {
+            theme_mode: s.theme_mode,
             mixed_port: s.mixed_port,
             bypass: s.bypass.clone(),
             default_user_agent: s.default_user_agent.clone(),
@@ -66,6 +67,20 @@ impl AppCore {
             revision: self.view.settings.revision,
         };
         self.view.mixed_port = s.mixed_port;
+    }
+
+    pub(super) fn set_theme_mode(&mut self, mode: meta::ThemeMode) {
+        if self.settings.theme_mode == mode {
+            return;
+        }
+        let previous = self.settings.theme_mode;
+        self.settings.theme_mode = mode;
+        if let Err(error) = self.save_settings_file() {
+            self.settings.theme_mode = previous;
+            self.view.notice = Some(error_notice(&error));
+        }
+        self.view.settings.theme_mode = self.settings.theme_mode;
+        self.view_dirty = true;
     }
 
     pub(super) fn set_ui_geometry(&mut self, geometry: meta::UiGeometry) {

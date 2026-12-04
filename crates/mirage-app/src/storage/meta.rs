@@ -67,6 +67,28 @@ impl UiGeometry {
     }
 }
 
+/// Saved appearance preference; older settings keep the light theme.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+    System,
+}
+
+impl ThemeMode {
+    pub const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0)
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or_default()
+    }
+}
+
 /// User preferences (DESIGN.md §13 `settings.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +105,8 @@ pub struct SettingsFile {
     _legacy_schema: (),
     #[serde(default)]
     pub ui_geometry: UiGeometry,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
     #[serde(default = "default_true")]
     pub system_proxy: bool,
     #[serde(default)]
@@ -130,6 +154,7 @@ impl Default for SettingsFile {
             _legacy_tun_disable_system_proxy: false,
             _legacy_schema: (),
             ui_geometry: UiGeometry::default(),
+            theme_mode: ThemeMode::default(),
             system_proxy: true,
             auto_connect: false,
             resume_connected: false,

@@ -17,6 +17,7 @@ import { RulesPage, RuleRow, ScriptRow } from "pages/rules.slint";
 import { LoopbackPanel, LoopbackRow } from "pages/loopback.slint";
 
 export { ProfileRow, GroupRow, NodeRow, AccountRow, ConnectionRow, OperationRow, ScriptRow }
+export { Theme }
 
 export enum TrayState { idle, connected, starting, stopping, restarting, error }
 
@@ -36,7 +37,7 @@ export component MainWindow inherits Window {
     preferred-height: root.initial-window-height;
     min-width: 700px;
     min-height: 460px;
-    background: root.surface-refresh ? Theme.surface : #FFFFFE;
+    background: root.surface-refresh ? Theme.surface : Theme.surface-alt;
 
     in property <string> version;
     in property <string> data-dir;
@@ -79,6 +80,7 @@ export component MainWindow inherits Window {
     in property <bool> probing-hosts;
     in property <[string]> provider-hosts;
     in property <[string]> egress-options;
+    in property <int> settings-theme-mode: -1;
     in property <int> settings-port;
     in property <string> settings-bypass;
     in property <string> settings-user-agent;
@@ -239,6 +241,7 @@ export component MainWindow inherits Window {
     callback import-legacy(string);
     callback probe-hosts();
     callback save-settings(string, string, string, bool, bool, bool, bool, string, string, int, bool);
+    callback set-theme-mode(int);
     callback manage-service(bool);
     callback update-geodata();
     callback export-diagnostics();
@@ -441,6 +444,8 @@ export component MainWindow inherits Window {
             }
             if root.page == 4: SettingsPage {
                 vertical-stretch: 1;
+                theme-mode: root.settings-theme-mode;
+                change-theme(mode) => { root.set-theme-mode(mode); }
                 saved-port: root.settings-port;
                 saved-bypass: root.settings-bypass;
                 saved-user-agent: root.settings-user-agent;

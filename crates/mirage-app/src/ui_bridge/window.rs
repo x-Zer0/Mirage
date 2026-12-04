@@ -1,7 +1,7 @@
 //! Windows can discard a software surface while Slint still caches its damage:
 //! a page switched while minimized or half off-screen stays stale once shown.
-use super::MainWindow;
-use crate::platform::windows::paint;
+use super::{MainWindow, Theme};
+use crate::platform::windows::{appearance, paint};
 use slint::ComponentHandle;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
@@ -18,6 +18,14 @@ pub(super) fn wire_restore(window: &MainWindow) {
             && watched.replace(hwnd) != hwnd
         {
             paint::watch(HWND(hwnd as *mut _));
+            if let Some(window) = weak.upgrade() {
+                super::theme::sync_system(&window);
+            }
+        }
+        if matches!(event, WindowEvent::ThemeChanged(_))
+            && let Some(window) = weak.upgrade()
+        {
+            super::theme::sync_system(&window);
         }
         // Make the frame answering an OS exposure a full one, before Slint draws it.
         if matches!(event, WindowEvent::RedrawRequested)
@@ -50,6 +58,12 @@ fn native_handle(window: &slint::Window) -> Option<isize> {
             _ => None,
         })
         .flatten()
+}
+
+pub(super) fn apply_titlebar(window: &MainWindow) {
+    if let Some(hwnd) = native_handle(window.window()) {
+        appearance::apply_titlebar(HWND(hwnd as *mut _), window.global::<Theme>().get_dark());
+    }
 }
 
 /// Restore the native window even if Slint's cached minimized state is stale.

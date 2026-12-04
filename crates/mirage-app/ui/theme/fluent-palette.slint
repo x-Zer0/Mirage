@@ -1,0 +1,56 @@
+// Replaces only Fluent's palette; widget behaviour and geometry stay upstream.
+// The build maps @mirage-theme to the same Theme global used by the application.
+export global FluentPalette {
+    in-out property <ColorScheme> color-scheme: Theme.dark ? ColorScheme.dark : ColorScheme.light;
+
+    out property <brush> background: Theme.surface;
+    out property <brush> foreground: Theme.text;
+    out property <brush> alternate-background: Theme.raised;
+    out property <brush> alternate-foreground: Theme.text;
+    out property <brush> control-background: Theme.surface;
+    out property <brush> control-foreground: Theme.text;
+    out property <brush> accent-background: Theme.primary;
+    out property <brush> accent-foreground: Theme.on-primary;
+    out property <brush> selection-background: Theme.primary;
+    out property <brush> selection-foreground: Theme.on-primary;
+    out property <brush> border: Theme.border;
+
+    out property <brush> secondary-accent-background: Theme.primary-hover;
+    out property <brush> tertiary-accent-background: Theme.primary-pressed;
+    out property <brush> accent-disabled: Theme.control-disabled;
+    out property <brush> accent-control-border: Theme.primary;
+    out property <brush> control-border: Theme.input-border;
+    out property <brush> text-accent-foreground-secondary: Theme.on-primary;
+    out property <brush> text-accent-foreground-disabled: Theme.text-disabled;
+    out property <brush> text-secondary: Theme.text-muted;
+    out property <brush> text-tertiary: Theme.text-muted;
+    out property <brush> text-disabled: Theme.text-disabled;
+    out property <brush> text-control-border: Theme.input-border;
+    out property <brush> control-secondary: Theme.nav-hover;
+    out property <brush> control-tertiary: Theme.card;
+    out property <brush> control-disabled: Theme.control-disabled;
+    out property <brush> control-alt-secondary: Theme.surface;
+    out property <brush> control-alt-tertiary: Theme.nav-hover;
+    out property <brush> control-alt-quaternary: Theme.card;
+    out property <brush> control-alt-disabled: Theme.control-disabled;
+    out property <brush> control-strong-stroke: Theme.input-border;
+    out property <brush> control-strong-stroke-disabled: Theme.border;
+    out property <brush> control-solid: Theme.text;
+    out property <brush> circle-border: Theme.input-border;
+    out property <brush> control-input-active: Theme.surface;
+    out property <brush> focus-stroke-inner: Theme.surface;
+    out property <brush> focus-stroke-outer: Theme.accent;
+    out property <brush> control-background-stroke-flyout: Theme.border;
+    out property <brush> sub-title-secondary: Theme.nav-hover;
+    out property <brush> sub-title-tertiary: Theme.card;
+    out property <brush> shadow: Theme.dark ? #00000042 : #00000024;
+    out property <brush> subtle: Theme.nav-hover;
+    out property <brush> subtle-secondary: Theme.nav-hover;
+    out property <brush> subtle-tertiary: Theme.card;
+    out property <brush> divider: Theme.border;
+    out property <brush> layer-on-mica-base-alt: Theme.card;
+    out property <brush> layer-on-mica-base-alt-secondary: Theme.nav-hover;
+    out property <brush> card-stroke: Theme.border;
+    out property <brush> state: Theme.text;
+    out property <brush> state-secondary: Theme.on-primary;
+}

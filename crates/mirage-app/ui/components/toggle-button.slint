@@ -12,8 +12,8 @@ export component ToggleButton inherits Rectangle {
     horizontal-stretch: 0;
     border-radius: 4px;
     border-width: 1px;
-    border-color: root.checked || focus.has-focus ? Theme.accent : Theme.border;
-    background: root.checked ? Theme.accent : Theme.surface;
+    border-color: focus.has-focus ? Theme.accent : root.checked ? Theme.primary : Theme.input-border;
+    background: root.checked ? Theme.primary : Theme.surface;
     opacity: root.enabled ? 1 : 0.5;
     accessible-role: button;
     accessible-enabled: root.enabled;
@@ -30,7 +30,7 @@ export component ToggleButton inherits Rectangle {
     }
     label := Text {
         text: root.text;
-        color: root.checked ? Theme.surface : Theme.text;
+        color: root.checked ? Theme.on-primary : Theme.text;
         horizontal-alignment: center;
         vertical-alignment: center;
     }

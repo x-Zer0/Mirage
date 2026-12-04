@@ -2786,6 +2786,7 @@ dependencies = [
  "embed-resource",
  "getrandom 0.4.3",
  "hex",
+ "i-slint-compiler",
  "image",
  "mirage-ipc",
  "percent-encoding",

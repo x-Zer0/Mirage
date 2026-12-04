@@ -1,4 +1,5 @@
 pub mod acl;
+pub mod appearance;
 pub mod autostart;
 pub mod clipboard;
 pub mod conflict;

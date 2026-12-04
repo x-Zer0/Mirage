@@ -139,6 +139,11 @@ fn wire_accounts(window: &MainWindow, commands: &Commands) {
 
 fn wire_settings(window: &MainWindow, commands: &Commands) {
     let c = commands.clone();
+    window.on_set_theme_mode(move |index| {
+        let mode = crate::storage::meta::ThemeMode::from_index(index.max(0) as usize);
+        send(&c, Command::SetThemeMode(mode));
+    });
+    let c = commands.clone();
     window.on_save_settings(
         move |port,
               bypass,

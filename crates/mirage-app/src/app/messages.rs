@@ -52,6 +52,7 @@ pub enum Command {
     /// Error bar retry button: re-sends the failed operation (§17.3).
     RetryNotice,
     SetRoutingMode(RoutingMode),
+    SetThemeMode(crate::storage::meta::ThemeMode),
     SaveSettings(super::settings::SettingsInput),
     /// Opens the UWP loopback dialog: reads the AppContainer list.
     ListLoopback,

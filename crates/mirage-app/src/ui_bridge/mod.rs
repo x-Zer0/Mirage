@@ -6,6 +6,7 @@ mod loopback_editor;
 mod models;
 mod rules_editor;
 mod scripts_editor;
+mod theme;
 mod updates;
 mod window;
 
@@ -31,6 +32,7 @@ impl Ui {
     ) -> Result<Self, slint::PlatformError> {
         let geometry = core.initial_ui_geometry();
         let window = MainWindow::new()?;
+        theme::apply(&window, core.initial_theme_mode());
         window.set_initial_window_width(geometry.window_width as f32);
         window.set_initial_window_height(geometry.window_height as f32);
         window.set_sidebar_width(geometry.sidebar_width as f32);

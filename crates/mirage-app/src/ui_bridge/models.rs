@@ -231,6 +231,7 @@ fn apply_accounts(w: &MainWindow, s: &AppStateView, prev: Option<&AppStateView>)
 
 fn apply_settings(w: &MainWindow, s: &AppStateView) {
     let st = &s.settings;
+    super::theme::apply(w, st.theme_mode);
     w.set_settings_port(i32::from(st.mixed_port));
     w.set_settings_bypass(st.bypass.clone().into());
     w.set_settings_user_agent(st.default_user_agent.clone().into());

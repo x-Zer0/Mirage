@@ -3,11 +3,14 @@
 //! presents what Slint marked dirty and then validates the whole window, so
 //! such exposures would keep stale pixels unless the next frame is full.
 
+use super::appearance;
 use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::GetUpdateRect;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-use windows::Win32::UI::WindowsAndMessaging::WM_PAINT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_THEMECHANGED,
+};
 
 const SUBCLASS_ID: usize = 0x4D50; // "MP"
 
@@ -44,5 +47,14 @@ unsafe extern "system" fn subclass_proc(
         EXPOSED.with(|e| e.set(true));
     }
     // SAFETY: forwards to the next procedure in the chain.
-    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    if matches!(
+        msg,
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED
+    ) {
+        appearance::reapply_titlebar(hwnd);
+    } else if msg == WM_NCDESTROY {
+        appearance::forget_titlebar(hwnd);
+    }
+    result
 }

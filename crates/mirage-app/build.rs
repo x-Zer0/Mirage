@@ -4,8 +4,11 @@ use image::codecs::ico::{IcoEncoder, IcoFrame};
 use resvg::{tiny_skia, usvg};
 use std::path::PathBuf;
 
+mod build_theme;
+
 fn main() {
-    slint_build::compile("ui/app.slint").expect("compile Slint UI");
+    let config = build_theme::configuration();
+    slint_build::compile_with_config("ui/app.slint", config).expect("compile Slint UI");
 
     // Application manifest: asInvoker, per-monitor DPI v2, UTF-8 code page, long paths.
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {

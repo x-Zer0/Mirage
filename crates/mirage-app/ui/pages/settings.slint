@@ -78,9 +78,10 @@ component SettingRow inherits HorizontalLayout {
     }
 }
 
-// Settings (DESIGN.md §17.1). Edits stay local until "保存"; the core
-// validates them and answers with a toast or the error bar.
+// Network/general edits stay local until "保存"; appearance saves independently.
 export component SettingsPage inherits VerticalLayout {
+    in property <int> theme-mode;
+    callback change-theme(int);
     in property <int> saved-port;
     in property <string> saved-bypass;
     in property <string> saved-user-agent;
@@ -159,6 +160,69 @@ export component SettingsPage inherits VerticalLayout {
             padding-bottom: 16px;
 
             SettingSection {
+                title: "常规";
+                SettingRow {
+                    title: "启动后自动连接";
+                    Switch { checked <=> root.auto-connect; accessible-label: "启动后自动连接"; }
+                }
+                Divider { }
+                SettingRow {
+                    title: "关闭窗口时最小化到托盘";
+                    description: "关闭此项后，关闭窗口即退出程序";
+                    Switch { checked <=> root.close-to-tray; accessible-label: "关闭窗口时最小化到托盘"; }
+                }
+                Divider { }
+                SettingRow {
+                    title: "开机启动";
+                    description: "登录后最小化到托盘运行";
+                    help-text: "开机启动写入当前用户的启动项（Run 键），不需要管理员权限；取消勾选并保存即移除。";
+                    Switch { checked <=> root.autostart; accessible-label: "开机启动"; }
+                }
+                Divider { }
+                SettingRow {
+                    title: "主题模式";
+                    description: "立即生效，自动保存";
+                    for name[i] in ["浅色", "暗色", "跟随系统"]: Button {
+                        text: name;
+                        checked: root.theme-mode == i;
+                        accessible-label: "主题：" + name;
+                        clicked => { root.change-theme(i); }
+                    }
+                }
+                Divider { }
+                SettingRow {
+                    title: "订阅默认 User-Agent";
+                    LineEdit {
+                        text <=> root.user-agent;
+                        width: root.wide-input;
+                        accessible-label: "订阅默认 User-Agent";
+                    }
+                }
+                Divider { }
+                SettingRow {
+                    title: "连接日志记录条数";
+                    description: "0 表示不记录，最多 10000 条";
+                    LineEdit {
+                        text <=> root.connection-log-limit;
+                        input-type: InputType.number;
+                        width: 120px;
+                        accessible-label: "连接日志记录条数";
+                    }
+                }
+                Divider { }
+                SettingRow {
+                    title: "配置日志保留天数";
+                    description: "0 表示不记录，最多 60 天";
+                    LineEdit {
+                        text <=> root.operation-log-days;
+                        input-type: InputType.number;
+                        width: 120px;
+                        accessible-label: "配置日志保留天数";
+                    }
+                }
+            }
+
+            SettingSection {
                 title: "网络";
                 SettingRow {
                     title: "本地代理端口";
@@ -226,58 +290,6 @@ export component SettingsPage inherits VerticalLayout {
                 }
             }
 
-            SettingSection {
-                title: "常规";
-                SettingRow {
-                    title: "启动后自动连接";
-                    Switch { checked <=> root.auto-connect; accessible-label: "启动后自动连接"; }
-                }
-                Divider { }
-                SettingRow {
-                    title: "关闭窗口时最小化到托盘";
-                    description: "关闭此项后，关闭窗口即退出程序";
-                    Switch { checked <=> root.close-to-tray; accessible-label: "关闭窗口时最小化到托盘"; }
-                }
-                Divider { }
-                SettingRow {
-                    title: "开机启动";
-                    description: "登录后最小化到托盘运行";
-                    help-text: "开机启动写入当前用户的启动项（Run 键），不需要管理员权限；取消勾选并保存即移除。";
-                    Switch { checked <=> root.autostart; accessible-label: "开机启动"; }
-                }
-                Divider { }
-                SettingRow {
-                    title: "订阅默认 User-Agent";
-                    LineEdit {
-                        text <=> root.user-agent;
-                        width: root.wide-input;
-                        accessible-label: "订阅默认 User-Agent";
-                    }
-                }
-                Divider { }
-                SettingRow {
-                    title: "连接日志记录条数";
-                    description: "0 表示不记录，最多 10000 条";
-                    LineEdit {
-                        text <=> root.connection-log-limit;
-                        input-type: InputType.number;
-                        width: 120px;
-                        accessible-label: "连接日志记录条数";
-                    }
-                }
-                Divider { }
-                SettingRow {
-                    title: "配置日志保留天数";
-                    description: "0 表示不记录，最多 60 天";
-                    LineEdit {
-                        text <=> root.operation-log-days;
-                        input-type: InputType.number;
-                        width: 120px;
-                        accessible-label: "配置日志保留天数";
-                    }
-                }
-            }
-
             // Actions here take effect immediately; they are not part of "保存设置".
             SettingSection {
                 title: "内核";
@@ -324,7 +336,7 @@ export component SettingsPage inherits VerticalLayout {
         padding-top: 12px;
         spacing: 8px;
         Text {
-            text: root.dirty ? "有未保存的修改" : "修改上方设置后需保存才会生效";
+            text: root.dirty ? "有未保存的修改" : "主题切换自动保存；其他修改需点击保存设置";
             color: root.dirty ? Theme.warn : Theme.text-muted;
             font-size: 12px;
             vertical-alignment: center;

@@ -220,6 +220,7 @@ pub fn stage_label(stage: &str) -> &'static str {
 /// Settings as shown on the settings page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsView {
+    pub theme_mode: crate::storage::meta::ThemeMode,
     pub mixed_port: u16,
     pub bypass: String,
     pub default_user_agent: String,

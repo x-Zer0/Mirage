@@ -44,6 +44,7 @@ impl AppCore {
             Command::DismissNotice => self.view.error = None,
             Command::RetryNotice => self.retry(),
             Command::SetRoutingMode(mode) => self.set_routing_mode(mode),
+            Command::SetThemeMode(mode) => self.set_theme_mode(mode),
             Command::SaveSettings(input) => self.save_settings(input),
             Command::ListLoopback => self.list_loopback(),
             Command::SaveLoopback(states) => self.save_loopback(states),
