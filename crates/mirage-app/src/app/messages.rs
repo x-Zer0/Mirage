@@ -84,6 +84,7 @@ pub enum Command {
     /// "保存并应用": save the full ordered script list and compose against the
     /// running config.  `entries` is the UI's draft (index 0 = highest priority).
     SaveScripts {
+        revision: i32,
         entries: Vec<crate::overrides::scripts::ScriptUiEntry>,
     },
     /// Re-download one script's body, keeping its position and enabled state.
@@ -196,7 +197,7 @@ pub(super) enum Internal {
         /// None = new entry; Some(id) = refresh of an existing one.
         existing_id: Option<crate::overrides::scripts::ScriptId>,
         name: String,
-        result: Result<crate::overrides::scripts::ScriptEntry, AppError>,
+        result: Result<(crate::overrides::scripts::ScriptEntry, String), AppError>,
     },
     FinalRulesReady(super::script_status::ScriptCheck, Result<String, AppError>),
 }

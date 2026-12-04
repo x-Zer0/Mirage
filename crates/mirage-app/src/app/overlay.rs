@@ -46,12 +46,11 @@ impl AppCore {
             return self.view.runtime.is_up();
         }
         let profile_id = running.profile_id.clone();
-        let (Some(binary), Some(rev)) = (
-            self.binary.clone(),
-            self.profiles
-                .get(&profile_id)
-                .and_then(|p| p.active_revision.clone()),
-        ) else {
+        let Some(rev) = self
+            .profiles
+            .get(&profile_id)
+            .and_then(|p| p.active_revision.clone())
+        else {
             return false;
         };
         let Some(req) = self.reload_request(&profile_id, rev) else {
@@ -84,7 +83,7 @@ impl AppCore {
                 previous,
                 attempted_scripts_key: wanted_scripts_key,
                 previous_scripts_key,
-                outcome: runtime::reapply(req, binary, checked).await,
+                outcome: runtime::reapply(req, checked).await,
             }
         });
         true

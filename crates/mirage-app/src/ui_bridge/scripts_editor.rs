@@ -51,9 +51,9 @@ pub fn wire(window: &MainWindow, commands: &mpsc::Sender<Command>) {
 
     // "保存并应用": collect working copy and send.
     let c = commands.clone();
-    window.on_save_scripts(move || {
+    window.on_save_scripts(move |revision| {
         let entries = collect_entries();
-        send(&c, Command::SaveScripts { entries });
+        send(&c, Command::SaveScripts { revision, entries });
     });
 
     let c = commands.clone();

@@ -192,6 +192,7 @@ async fn launch(
 }
 pub struct ReloadRequest {
     pub layout: Layout,
+    pub binary: CoreBinary,
     pub profile: Profile,
     pub controller: Controller,
     pub controller_addr: SocketAddr,
@@ -223,12 +224,13 @@ pub struct CheckedOverlay {
 
 #[derive(Debug)]
 pub enum ReloadOutcome {
-    Applied,
-    /// A script failed during candidate composition before changing the running core.
+    Applied {
+        user: UserOverlay,
+        /// A plain revision can stay active without an incompatible manual overlay.
+        skipped_overlay: Option<String>,
+    },
+    /// The final candidate failed before changing the running core.
     Rejected(AppError),
-    /// The candidate only failed with the user overlay; it runs without it
-    /// and stays valid (iteration 2 §1.1).
-    AppliedWithoutOverlay(String),
     /// Candidate rejected; the core runs last_good again.
     RolledBack(String),
     /// Neither candidate nor last_good could be hot-applied; restart the core.
@@ -249,13 +251,14 @@ pub enum OverlayOutcome {
 /// first (unless `checked`), then hot reload, falling back to the saved run YAML
 /// (iteration 2 §1.3). The revision itself is never marked invalid by an
 /// overlay failure.
-pub async fn reapply(req: ReloadRequest, binary: CoreBinary, checked: bool) -> OverlayOutcome {
+pub async fn reapply(req: ReloadRequest, checked: bool) -> OverlayOutcome {
     let rev = &req.candidate;
     let composed = match compose_revision(&req, rev, &req.user) {
         Ok(composed) => composed,
         Err(e) => return OverlayOutcome::Rejected(e),
     };
-    if !checked && let Err(e) = check::check(&binary, &req.layout, &new_id(), &composed.yaml).await
+    if !checked
+        && let Err(e) = check::check(&req.binary, &req.layout, &new_id(), &composed.yaml).await
     {
         return OverlayOutcome::Rejected(e);
     }
@@ -296,15 +299,26 @@ fn snapshot_run_config(req: &ReloadRequest) -> AppResult<Composed> {
 /// Hot-applies a checked revision to the running core, rolling back to
 /// last_good on failure (§8 steps 7–9, §16.4).
 pub async fn reload(req: ReloadRequest) -> ReloadOutcome {
-    let applied = match compose_revision(&req, &req.candidate, &req.user) {
-        Ok(composed) => apply_composed(&req, composed).await,
-        Err(error) if error.kind == AppErrorKind::ScriptFailed => {
-            return ReloadOutcome::Rejected(error);
-        }
-        Err(error) => Err(error),
-    };
+    if req.scripts.iter().any(|entry| entry.enabled) {
+        let user = req.user.clone();
+        return match reapply(req, false).await {
+            OverlayOutcome::Applied => ReloadOutcome::Applied {
+                user,
+                skipped_overlay: None,
+            },
+            OverlayOutcome::Rejected(error) => ReloadOutcome::Rejected(error),
+            OverlayOutcome::RolledBack(reason) => ReloadOutcome::RolledBack(reason),
+            OverlayOutcome::NeedsRestart(reason) => ReloadOutcome::NeedsRestart(reason),
+        };
+    }
+    let applied = apply_revision(&req, &req.candidate, &req.user).await;
     let reason = match applied {
-        Ok(()) => return ReloadOutcome::Applied,
+        Ok(()) => {
+            return ReloadOutcome::Applied {
+                user: req.user,
+                skipped_overlay: None,
+            };
+        }
         Err(e) => {
             tracing::warn!(error = %e, "hot reload failed, rolling back");
             e.user_message()
@@ -314,7 +328,12 @@ pub async fn reload(req: ReloadRequest) -> ReloadOutcome {
     // the revision (iteration 2 §1.1).
     if req.user != UserOverlay::default() {
         match apply_revision(&req, &req.candidate, &UserOverlay::default()).await {
-            Ok(()) => return ReloadOutcome::AppliedWithoutOverlay(reason),
+            Ok(()) => {
+                return ReloadOutcome::Applied {
+                    user: req.user,
+                    skipped_overlay: Some(reason),
+                };
+            }
             Err(e) => tracing::warn!(error = %e, "hot reload without overlay failed"),
         }
     }

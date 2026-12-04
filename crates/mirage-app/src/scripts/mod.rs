@@ -12,6 +12,7 @@ pub use compose_chain::{ChainInput, run_chain};
 
 use crate::domain::redact::redact_text;
 use rquickjs::{Context, Function, Runtime, Value as JsValue};
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
@@ -104,23 +105,53 @@ pub fn run_script(
             ));
         }
 
-        let out = value::js_to_yaml(returned).ok_or_else(|| {
-            ScriptError::new(script_name, "返回值无效", "main() 返回了不可转换的对象")
-        })?;
-
+        let out = value::js_to_yaml(returned, deadline)
+            .map_err(|reason| ScriptError::new(script_name, "输出转换失败", reason))?;
         validate_output(&out, script_name)?;
+        serialize_output(&out, script_name, deadline)
+    })
+}
 
-        let yaml_text = serde_yaml_ng::to_string(&out)
-            .map_err(|e| ScriptError::new(script_name, "输出序列化失败", e.to_string()))?;
-        if yaml_text.len() > MAX_OUTPUT_BYTES {
-            return Err(ScriptError::new(
-                script_name,
-                "输出过大",
-                format!("超过 {} 字节", MAX_OUTPUT_BYTES),
+struct OutputWriter {
+    bytes: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Write for OutputWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.flush()?;
+        if data.len() > MAX_OUTPUT_BYTES - self.bytes.len() {
+            return Err(io::Error::other("脚本输出超过 4 MiB"));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "脚本输出序列化超时",
             ));
         }
-        Ok(yaml_text)
-    })
+        Ok(())
+    }
+}
+
+fn serialize_output(
+    out: &serde_yaml_ng::Value,
+    script: &str,
+    deadline: Instant,
+) -> Result<String, ScriptError> {
+    let mut writer = OutputWriter {
+        bytes: Vec::new(),
+        deadline,
+    };
+    serde_yaml_ng::to_writer(&mut writer, out)
+        .and_then(|()| writer.flush().map_err(serde::ser::Error::custom))
+        .map_err(|e| ScriptError::new(script, "输出序列化失败", e.to_string()))?;
+    String::from_utf8(writer.bytes)
+        .map_err(|_| ScriptError::new(script, "输出序列化失败", "输出不是 UTF-8"))
 }
 
 /// Rust-side pre-validation before the config reaches `mihomo -t`

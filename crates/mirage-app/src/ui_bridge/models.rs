@@ -276,7 +276,7 @@ fn apply_scripts(
     prev: Option<&crate::app::state::ScriptsView>,
 ) {
     w.set_scripts_saving(s.saving);
-    w.set_scripts_revision(i32::try_from(s.revision).unwrap_or(0));
+    w.set_scripts_revision(s.revision);
     if prev.is_none_or(|p| p.revision != s.revision) {
         super::scripts_editor::reset(w, &s.rows);
     } else {

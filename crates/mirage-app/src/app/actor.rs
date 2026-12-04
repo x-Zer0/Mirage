@@ -69,10 +69,14 @@ impl AppCore {
             view.notice = Some(error_notice(&e));
             Default::default()
         });
-        let scripts = crate::overrides::scripts::load(&layout).unwrap_or_else(|e| {
-            view.notice = Some(error_notice(&e));
-            Default::default()
-        });
+        let (scripts, scripts_revision) = match crate::overrides::scripts::load(&layout) {
+            Ok(scripts) => (scripts, 1),
+            Err(e) => {
+                let e = e.append("。请修复脚本列表文件后重启 Mirage。");
+                view.notice = Some(error_notice(&e));
+                (Default::default(), 0)
+            }
+        };
         Self {
             layout,
             state_tx,
@@ -109,7 +113,7 @@ impl AppCore {
             hosts,
             rules,
             scripts,
-            scripts_revision: 0,
+            scripts_revision,
             scripts_fetching: HashSet::new(),
             script_errors: HashMap::new(),
             failed_overlay: None,
@@ -213,6 +217,7 @@ impl AppCore {
         }
         self.refresh_settings_view();
         self.refresh_override_views();
+        self.refresh_scripts_view();
         self.refresh_profiles_view();
         self.refresh_accounts_view();
         self.publish();

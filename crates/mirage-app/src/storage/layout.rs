@@ -77,18 +77,9 @@ impl Layout {
         self.overrides_dir().join("scripts.json")
     }
 
-    /// Cached script bodies, one `<id>.js` per entry.
+    /// Versioned override-script bodies and legacy ID-named bodies.
     pub fn scripts_dir(&self) -> PathBuf {
         self.overrides_dir().join("scripts")
-    }
-
-    pub fn script_file(&self, id: &str) -> PathBuf {
-        // Same traversal guard as `profile_dir`.
-        if id.contains("..") || id.contains('/') || id.contains('\\') {
-            tracing::warn!(id, "script_file rejected (invalid id)");
-            return self.scripts_dir().join("invalid.js");
-        }
-        self.scripts_dir().join(format!("{id}.js"))
     }
 
     pub fn operation_logs_dir(&self) -> PathBuf {

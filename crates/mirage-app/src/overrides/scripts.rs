@@ -5,10 +5,16 @@
 //! `meta.rs`: atomic writes, `deny_unknown_fields` with `#[serde(default)]`
 //! for forward-compat, file absent → empty list.
 
-use crate::domain::error::{AppError, AppResult};
-use crate::domain::model::{Timestamp, new_id};
-use crate::storage::{atomic, layout::Layout};
+use crate::domain::error::{AppError, AppErrorKind, AppResult};
+use crate::domain::model::{Timestamp, new_id, now};
+use crate::storage::{atomic, layout::Layout, meta};
+use crate::subscriptions::revisions::sha256_hex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
 
 const STAGE: &str = "overrides.scripts";
 pub const MAX_SCRIPTS: usize = 20;
@@ -35,9 +41,12 @@ pub struct ScriptEntry {
     /// None until the first attempt.
     #[serde(default)]
     pub last_fetched: Option<Timestamp>,
-    /// SHA-256 hex of the cached `<id>.js`; None until first fetch.
+    /// SHA-256 of the indexed body; absent until the first successful download.
     #[serde(default)]
     pub content_sha256: Option<String>,
+    /// An in-flight clone keeps its verified source even after refresh or deletion.
+    #[serde(skip)]
+    source: Option<Arc<str>>,
     /// Last fetch/execution error (redacted), display-only.
     #[serde(default)]
     pub last_error: Option<String>,
@@ -67,8 +76,53 @@ impl ScriptEntry {
             interval_hours,
             last_fetched: None,
             content_sha256: None,
+            source: None,
             last_error: None,
         }
+    }
+
+    pub fn store_download(&mut self, layout: &Layout, text: String) -> AppResult<()> {
+        let sha = sha256_hex(text.as_bytes());
+        let (version, _) = body_paths(layout, &self.id, &sha)?;
+        atomic::write(&version, text.as_bytes()).map_err(|e| AppError::storage(STAGE, e))?;
+        self.content_sha256 = Some(sha);
+        self.source = Some(text.into());
+        self.last_fetched = Some(now());
+        self.last_error = None;
+        Ok(())
+    }
+
+    pub fn read_content(&self, layout: &Layout) -> AppResult<(Arc<str>, &str)> {
+        let sha = self.content_sha256.as_deref().ok_or_else(|| {
+            AppError::new(
+                AppErrorKind::ScriptFailed,
+                STAGE,
+                "缺少脚本正文摘要，请刷新",
+            )
+        })?;
+        if let Some(source) = &self.source {
+            return Ok((source.clone(), sha));
+        }
+        let (version, legacy) = body_paths(layout, &self.id, sha)?;
+        let file = std::fs::File::open(version)
+            .or_else(|e| match e.kind() {
+                io::ErrorKind::NotFound => std::fs::File::open(legacy),
+                _ => Err(e),
+            })
+            .map_err(|e| AppError::storage(STAGE, e))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SCRIPT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| AppError::storage(STAGE, e))?;
+        if bytes.len() > MAX_SCRIPT_BYTES || sha256_hex(&bytes) != sha {
+            return Err(AppError::new(
+                AppErrorKind::ScriptFailed,
+                STAGE,
+                "脚本缓存与已保存的摘要不符，请刷新",
+            ));
+        }
+        let source = String::from_utf8(bytes).map_err(|e| AppError::storage(STAGE, e))?;
+        Ok((source.into(), sha))
     }
 }
 
@@ -83,48 +137,83 @@ pub struct ScriptsFile {
 /// Load the script list; returns an empty list when the file is absent
 /// (old installs without the feature — zero migration required).
 pub fn load(layout: &Layout) -> AppResult<ScriptsFile> {
-    let path = layout.scripts_file();
-    if !path.exists() {
-        return Ok(ScriptsFile::default());
+    let mut file: ScriptsFile = meta::load(&layout.scripts_file(), STAGE)?;
+    for entry in &mut file.scripts {
+        match entry.read_content(layout) {
+            Ok((source, _)) => entry.source = Some(source),
+            Err(error) => entry.last_error = Some(error.user_message()),
+        }
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| AppError::storage(STAGE, e))?;
-    serde_json::from_str(&text).map_err(|e| AppError::storage(STAGE, e))
+    prune_content(layout, &file);
+    Ok(file)
 }
 
 /// Write the script list atomically.
 pub fn save(layout: &Layout, file: &ScriptsFile) -> AppResult<()> {
-    let text = serde_json::to_string_pretty(file).map_err(|e| AppError::internal(STAGE, e))?;
-    atomic::write(layout.scripts_file().as_ref(), text.as_bytes())
-        .map_err(|e| AppError::storage(STAGE, e))
+    meta::save(&layout.scripts_file(), file, STAGE)
 }
 
-/// Read the cached body for one script.  Returns `NotAConfig` when the file is
-/// missing (not yet downloaded) so the caller can surface a clear message.
-pub fn read_content(layout: &Layout, id: &ScriptId) -> AppResult<String> {
-    let path = layout.script_file(id);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(AppError::new(
-            crate::domain::error::AppErrorKind::ScriptFailed,
-            STAGE,
-            format!("脚本内容未下载（{id}）"),
-        )),
-        Err(e) => Err(AppError::storage(STAGE, e)),
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn body_paths(layout: &Layout, id: &str, sha: &str) -> AppResult<(PathBuf, PathBuf)> {
+    let id = Uuid::parse_str(id).map_err(|e| AppError::storage(STAGE, e))?;
+    if !valid_sha(sha) {
+        return Err(AppError::storage(STAGE, "脚本摘要无效，请刷新"));
+    }
+    let dir = layout.scripts_dir();
+    Ok((
+        dir.join(format!("{id}.{sha}.js")),
+        dir.join(format!("{id}.js")),
+    ))
+}
+
+/// Only the actor writes bodies and the index. Cloned entries pin source bytes
+/// in memory, so files unreachable from the durable index can be collected now.
+pub fn prune_content(layout: &Layout, file: &ScriptsFile) {
+    let mut keep = HashSet::new();
+    for entry in &file.scripts {
+        // An incomplete index cannot safely identify which files to discard.
+        let Some(sha) = &entry.content_sha256 else {
+            return;
+        };
+        let Ok((version, legacy)) = body_paths(layout, &entry.id, sha) else {
+            return;
+        };
+        if !matches!(version.try_exists(), Ok(true)) {
+            keep.insert(legacy);
+        }
+        keep.insert(version);
+    }
+    let Ok(items) = std::fs::read_dir(layout.scripts_dir()) else {
+        return;
+    };
+    for item in items.flatten() {
+        let path = item.path();
+        if is_body_file(&path)
+            && !keep.contains(&path)
+            && let Err(error) = std::fs::remove_file(&path)
+        {
+            tracing::warn!(%error, "could not prune override-script cache");
+        }
     }
 }
 
-/// Atomically write a script body to `<id>.js`.
-/// Returns the SHA-256 hex of the written content.
-pub fn write_content(layout: &Layout, id: &ScriptId, text: &str) -> AppResult<String> {
-    use sha2::{Digest, Sha256};
-    atomic::write(layout.script_file(id).as_ref(), text.as_bytes())
-        .map_err(|e| AppError::storage(STAGE, e))?;
-    Ok(hex::encode(Sha256::digest(text.as_bytes())))
-}
-
-/// Best-effort: delete the cached body (on remove / replace).
-pub fn remove_content(layout: &Layout, id: &ScriptId) {
-    let _ = std::fs::remove_file(layout.script_file(id));
+fn is_body_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name
+        .strip_suffix(".js.tmp")
+        .or_else(|| name.strip_suffix(".js"))
+    else {
+        return false;
+    };
+    let (id, sha) = stem
+        .split_once('.')
+        .map_or((stem, None), |(id, sha)| (id, Some(sha)));
+    Uuid::parse_str(id).is_ok() && sha.is_none_or(valid_sha)
 }
 
 /// UI draft entry for `SaveScripts` — the full ordered list as the user

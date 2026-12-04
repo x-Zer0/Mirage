@@ -161,7 +161,7 @@ export component MainWindow inherits Window {
     in property <bool> scripts-saving;
     in property <int> scripts-revision;
     callback add-script();
-    callback save-scripts();           // Bridge serialises the draft list
+    callback save-scripts(int);        // Revision of the displayed draft list
     callback refresh-script(string);   // id
     callback delete-script(string);    // id
     callback toggle-script(string, bool);  // id, enabled
@@ -422,7 +422,7 @@ export component MainWindow inherits Window {
                 script-rows: root.script-rows;
                 scripts-saving: root.scripts-saving;
                 scripts-revision: root.scripts-revision;
-                save-scripts => { root.save-scripts(); }
+                save-scripts => { root.save-scripts(root.scripts-revision); }
                 refresh-script(id) => { root.refresh-script(id); }
                 delete-script(id) => { root.delete-script(id); }
                 view-final-rules => { root.view-final-rules(); }

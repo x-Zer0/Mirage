@@ -284,8 +284,8 @@ pub struct ScriptsView {
     pub rows: Vec<ScriptRowState>,
     /// Save+apply in flight.
     pub saving: bool,
-    /// Bumped on every list change, so the page can reset its draft.
-    pub revision: u64,
+    /// Zero on the initial snapshot and when the saved index could not be loaded.
+    pub revision: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

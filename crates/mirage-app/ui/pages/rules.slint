@@ -384,7 +384,7 @@ component ScriptsTab inherits VerticalLayout {
             icon: @image-url("../../assets/icons/lucide/plus.svg");
             colorize-icon: true;
             horizontal-stretch: 0;
-            enabled: !root.saving;
+            enabled: root.revision > 0 && !root.saving;
             clicked => { root.add-script(); }
         }
     }
@@ -396,7 +396,7 @@ component ScriptsTab inherits VerticalLayout {
         vertical-stretch: 0;
     }
     if root.rows.length == 0: Text {
-        text: "暂无覆写脚本。点击右上角“添加脚本”输入名称和脚本地址。";
+        text: root.revision == 0 ? "脚本列表尚未加载" : "暂无覆写脚本。点击右上角“添加脚本”输入名称和脚本地址。";
         color: Theme.text-muted;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -497,7 +497,7 @@ component ScriptsTab inherits VerticalLayout {
         Button {
             text: root.saving ? "正在校验…" : "保存并应用";
             primary: true;
-            enabled: !root.saving;
+            enabled: root.revision > 0 && !root.saving;
             icon: @image-url("../../assets/icons/lucide/check.svg");
             colorize-icon: true;
             clicked => { root.save-scripts(); }  // Bridge serialises draft.

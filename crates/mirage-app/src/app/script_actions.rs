@@ -34,11 +34,13 @@ impl AppCore {
     }
 
     /// "保存并应用": commit the draft list and hot-reload if connected.
-    pub(super) fn save_scripts(&mut self, entries: Vec<ScriptUiEntry>) {
-        // Merge ui draft back into the stored entries, preserving download
-        // state (sha, last_fetched, last_error) for existing scripts.
-        let merged = self.merge_ui_entries(entries);
-        let new_file = ScriptsFile { scripts: merged };
+    pub(super) fn save_scripts(&mut self, revision: i32, entries: Vec<ScriptUiEntry>) {
+        let Some(new_file) = self.merge_ui_entries(revision, entries) else {
+            self.view.notice = Some(Notice::error(
+                "脚本列表尚未加载或已变更，请核对最新列表后重新保存".into(),
+            ));
+            return;
+        };
         if self.commit_scripts(new_file, true) {
             self.apply_saved_scripts("覆写脚本已保存");
         }
@@ -60,24 +62,18 @@ impl AppCore {
 
         let egress = self.settings.provider_egress;
         let core_port = self.running.as_ref().map(|r| r.mixed_port);
-        let layout = self.layout.clone();
         let permits = self.fetch_permits.clone();
 
         self.spawn(async move {
             let _permit = permits.acquire_owned().await;
-            let result = download_script(&entry, egress, core_port).await;
-            let updated = result.and_then(|content| {
-                let sha = scripts::write_content(&layout, &entry.id, &content)?;
-                let mut updated = entry.clone();
-                updated.content_sha256 = Some(sha);
-                updated.last_fetched = Some(now());
-                updated.last_error = None;
-                Ok(updated)
-            });
+            let name = entry.name.clone();
+            let result = download_script(&entry, egress, core_port)
+                .await
+                .map(|content| (entry, content));
             Internal::ScriptDownloaded {
                 existing_id: Some(id),
-                name: entry.name.clone(),
-                result: updated,
+                name,
+                result,
             }
         });
     }
@@ -86,30 +82,40 @@ impl AppCore {
         &mut self,
         existing_id: Option<ScriptId>,
         name: String,
-        result: AppResult<ScriptEntry>,
+        result: AppResult<(ScriptEntry, String)>,
     ) {
         if let Some(ref id) = existing_id {
             self.scripts_fetching.remove(id);
             if !self.scripts.scripts.iter().any(|s| &s.id == id) {
                 // A refresh may finish after the entry was deleted.
-                scripts::remove_content(&self.layout, id);
                 self.refresh_scripts_view();
                 return;
             }
         }
-        match result {
-            Ok(entry) => {
-                let mut updated = self.scripts.scripts.clone();
-                if let Some(e) = updated.iter_mut().find(|s| s.id == entry.id) {
-                    // Keep edits saved while the download was in flight.
-                    e.content_sha256 = entry.content_sha256;
-                    e.last_fetched = entry.last_fetched;
-                    e.last_error = entry.last_error;
-                } else {
+        let result = result.and_then(|(entry, source)| {
+            let mut updated = self.scripts.scripts.clone();
+            let target = match updated.iter().position(|s| s.id == entry.id) {
+                Some(i) => i,
+                None => {
+                    if updated.len() >= scripts::MAX_SCRIPTS {
+                        return Err(AppError::new(
+                            AppErrorKind::InvalidInput,
+                            STAGE,
+                            "脚本列表已满",
+                        ));
+                    }
                     updated.insert(0, entry);
+                    0
                 }
-                let new_file = ScriptsFile { scripts: updated };
-                if !self.commit_scripts(new_file, existing_id.is_none()) {
+            };
+            updated[target].store_download(&self.layout, source)?;
+            Ok(ScriptsFile { scripts: updated })
+        });
+        match result {
+            Ok(file) => {
+                let committed = self.commit_scripts(file, existing_id.is_none());
+                scripts::prune_content(&self.layout, &self.scripts);
+                if !committed {
                     return;
                 }
                 if self.running.is_some() {
@@ -152,7 +158,7 @@ impl AppCore {
         if !self.commit_scripts(ScriptsFile { scripts: remaining }, true) {
             return;
         }
-        scripts::remove_content(&self.layout, &id);
+        scripts::prune_content(&self.layout, &self.scripts);
         self.apply_saved_scripts("脚本已删除");
     }
 
@@ -231,6 +237,10 @@ impl AppCore {
 
     /// Commit storage before changing the saved list in memory or in the UI.
     fn commit_scripts(&mut self, file: ScriptsFile, list_changed: bool) -> bool {
+        if self.scripts_revision == 0 {
+            self.view.notice = Some(Notice::error("脚本列表读取失败，请修复后重启".into()));
+            return false;
+        }
         if let Err(e) = scripts::save(&self.layout, &file) {
             self.refresh_scripts_view();
             self.view.notice = Some(error_notice(&e));
@@ -238,7 +248,7 @@ impl AppCore {
         }
         self.scripts = file;
         if list_changed {
-            self.scripts_revision += 1;
+            self.scripts_revision = self.scripts_revision.checked_add(1).unwrap_or(1);
         }
         self.refresh_scripts_view();
         true
@@ -325,25 +335,30 @@ impl AppCore {
         self.view_dirty = true;
     }
 
-    fn merge_ui_entries(&self, ui: Vec<ScriptUiEntry>) -> Vec<ScriptEntry> {
-        let old = &self.scripts.scripts;
-        let mut merged: Vec<ScriptEntry> = Vec::with_capacity(ui.len());
-        for u in ui {
-            if let Some(existing) = old.iter().find(|e| e.id == u.id) {
-                let mut e = existing.clone();
-                e.name = u.name;
-                e.enabled = u.enabled;
-                merged.push(e);
-            } else {
-                tracing::warn!(id = %u.id, "UI draft references unknown script; dropped");
-            }
+    fn merge_ui_entries(&self, revision: i32, ui: Vec<ScriptUiEntry>) -> Option<ScriptsFile> {
+        let saved = &self.scripts.scripts;
+        if revision == 0 || revision != self.scripts_revision || ui.len() != saved.len() {
+            return None;
         }
-        merged
+        let mut remaining: std::collections::HashMap<_, _> =
+            saved.iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut scripts = Vec::with_capacity(ui.len());
+        for draft in ui {
+            let mut entry = remaining.remove(draft.id.as_str())?.clone();
+            entry.name = draft.name;
+            entry.enabled = draft.enabled;
+            scripts.push(entry);
+        }
+        Some(ScriptsFile { scripts })
     }
 
     /// Add a new script: download → validate → write content → insert at the
     /// top of the list (enabled).  On success, auto-apply when connected.
     pub(super) fn add_script(&mut self, name: String, url: String, interval_hours: u32) {
+        if self.scripts_revision == 0 {
+            self.view.notice = Some(Notice::error("脚本列表未能加载，请先恢复索引文件".into()));
+            return;
+        }
         if self.scripts.scripts.len() >= scripts::MAX_SCRIPTS {
             self.view.notice = Some(Notice::error(format!(
                 "最多 {} 个覆写脚本",
@@ -359,10 +374,9 @@ impl AppCore {
             return;
         }
         let interval_hours = interval_hours.min(super::settings::MAX_INTERVAL_HOURS);
-        let mut entry = ScriptEntry::new(name.clone(), url, interval_hours);
+        let entry = ScriptEntry::new(name.clone(), url, interval_hours);
         let egress = self.settings.provider_egress;
         let core_port = self.running.as_ref().map(|r| r.mixed_port);
-        let layout = self.layout.clone();
         let permits = self.fetch_permits.clone();
 
         self.refresh_scripts_view();
@@ -370,13 +384,7 @@ impl AppCore {
             let _permit = permits.acquire_owned().await;
             let result = download_script(&entry, egress, core_port)
                 .await
-                .and_then(|content| {
-                    let sha = scripts::write_content(&layout, &entry.id, &content)?;
-                    entry.content_sha256 = Some(sha);
-                    entry.last_fetched = Some(crate::domain::model::now());
-                    entry.last_error = None;
-                    Ok(entry)
-                });
+                .map(|content| (entry, content));
             Internal::ScriptDownloaded {
                 existing_id: None,
                 name,

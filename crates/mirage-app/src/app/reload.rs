@@ -2,6 +2,7 @@
 use super::runtime::ReloadOutcome;
 use super::state::{Notice, RuntimeStatus};
 use super::{AppCore, Internal, info_notice, runtime, updates::profile_time};
+use crate::cores::mihomo::compose::UserOverlay;
 use crate::domain::error::AppError;
 use crate::domain::model::{FetchRecord, ProfileId, RevisionId, Validity, now};
 use crate::overrides::scripts;
@@ -54,6 +55,7 @@ impl AppCore {
         };
         Some(runtime::ReloadRequest {
             layout: self.layout.clone(),
+            binary: self.binary.clone()?,
             profile: profile.clone(),
             controller: running.controller.clone(),
             controller_addr: running.controller_addr,
@@ -74,10 +76,6 @@ impl AppCore {
         let Some(req) = self.reload_request(profile_id, candidate.clone()) else {
             return;
         };
-        // Candidate and fallback are both composed with this overlay.
-        if let Some(running) = self.running.as_mut() {
-            running.user = req.user.clone();
-        }
         let generation = self.generation;
         let attempted_scripts_key = scripts::execution_key(&self.scripts);
         let profile_id = profile_id.clone();
@@ -124,11 +122,18 @@ impl AppCore {
             .map(|p| p.name.clone())
             .unwrap_or_default();
         match outcome {
-            ReloadOutcome::Applied => {
-                self.finish_reloaded_revision(&profile_id, &revision, &name, None);
-            }
-            ReloadOutcome::AppliedWithoutOverlay(reason) => {
-                self.finish_reloaded_revision(&profile_id, &revision, &name, Some(reason));
+            ReloadOutcome::Applied {
+                user,
+                skipped_overlay,
+            } => {
+                self.finish_reloaded_revision(
+                    &profile_id,
+                    &revision,
+                    &name,
+                    user,
+                    attempted_scripts_key,
+                    skipped_overlay,
+                );
             }
             ReloadOutcome::Rejected(error) => {
                 self.reject_reloaded_revision(
@@ -145,7 +150,9 @@ impl AppCore {
                     "失败",
                     &format!("新配置应用失败: {reason}; 已回退到原版本"),
                 );
-                self.mark_invalid(&profile_id, &revision, &reason);
+                if attempted_scripts_key.is_empty() {
+                    self.mark_invalid(&profile_id, &revision, &reason);
+                }
                 self.view.notice = Some(Notice::error(format!(
                     "\"{name}\" 新版本应用失败, 已回退到上一个可用版本: {reason}"
                 )));
@@ -156,7 +163,9 @@ impl AppCore {
                     "失败",
                     &format!("新配置应用失败: {reason}; 正在使用原版本重启"),
                 );
-                self.mark_invalid(&profile_id, &revision, &reason);
+                if attempted_scripts_key.is_empty() {
+                    self.mark_invalid(&profile_id, &revision, &reason);
+                }
                 self.view.notice = Some(Notice::error(format!(
                     "\"{name}\" 新版本应用失败, 正在用上一个可用版本重启内核: {reason}"
                 )));
@@ -180,8 +189,20 @@ impl AppCore {
         profile_id: &ProfileId,
         revision: &RevisionId,
         name: &str,
+        user: UserOverlay,
+        scripts_key: Vec<(String, String)>,
         without_overlay: Option<String>,
     ) {
+        if let Some(running) = self.running.as_mut() {
+            running.scripts_key = scripts_key.clone();
+            if without_overlay.is_some() {
+                running.user = UserOverlay::default();
+                self.failed_overlay = Some((user, scripts_key));
+            } else {
+                running.user = user;
+                self.failed_overlay = None;
+            }
+        }
         self.clear_script_errors(profile_id);
         let saved = self.mark_good(profile_id, revision);
         let Some(reason) = without_overlay else {
@@ -199,17 +220,9 @@ impl AppCore {
             saved,
             "新配置已应用，附加规则 / Hosts / IPv6 设置未生效",
         );
-        if let Some(running) = self.running.as_mut() {
-            // Not retried until the user changes the overlay again.
-            let failed = std::mem::take(&mut running.user);
-            self.failed_overlay = Some((
-                failed,
-                crate::overrides::scripts::execution_key(&self.scripts),
-            ));
-            self.view.notice = Some(Notice::error(format!(
-                "\"{name}\" 已更新，但与附加规则 / Hosts / IPv6 设置一起应用失败，当前不带这些设置运行，请在“规则”或“设置”页检查后重新保存：{reason}"
-            )));
-        }
+        self.view.notice = Some(Notice::error(format!(
+            "\"{name}\" 已更新，但与附加规则 / Hosts / IPv6 设置一起应用失败，当前不带这些设置运行，请在“规则”或“设置”页检查后重新保存：{reason}"
+        )));
     }
 
     fn reject_reloaded_revision(
@@ -224,9 +237,12 @@ impl AppCore {
             self.record_script_candidate_error(profile_id, revision, error);
         }
         let reason = error.user_message();
-        let text = format!("新版本未应用，仍运行上一次成功的配置：{reason}");
+        let text = format!("候选版本 {revision} 未应用，仍运行上一次成功的配置：{reason}");
         self.finish_update_log(profile_id, "失败", &text);
-        self.view.notice = Some(Notice::error(format!("\"{name}\" {text}")));
+        self.view.notice = Some(
+            Notice::error(format!("\"{name}\" {text}"))
+                .with_stage(super::state::stage_label(error.stage)),
+        );
     }
 
     pub(super) fn commit_queued_revision(&mut self) {

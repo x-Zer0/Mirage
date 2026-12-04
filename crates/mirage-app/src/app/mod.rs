@@ -107,8 +107,8 @@ struct AppCore {
     /// `overrides/scripts.json` as saved: the global ordered override-script
     /// list (routing-override-subscriptions.md §6.1).
     scripts: crate::overrides::scripts::ScriptsFile,
-    /// Saved list version; download/status updates preserve the UI draft.
-    scripts_revision: u64,
+    /// Zero until the script index has been loaded successfully.
+    scripts_revision: i32,
     /// Script ids with a download/refresh in flight.
     scripts_fetching: HashSet<crate::overrides::scripts::ScriptId>,
     /// Ephemeral execution failures, keyed by script ID rather than display name.

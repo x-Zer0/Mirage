@@ -60,7 +60,7 @@ impl AppCore {
             } => self.set_update_policy(&id, interval_hours, egress),
             Command::CopyProfileUrl(id) => self.copy_profile_url(&id),
             Command::UpdateGeodata => self.update_geodata(),
-            Command::SaveScripts { entries } => self.save_scripts(entries),
+            Command::SaveScripts { revision, entries } => self.save_scripts(revision, entries),
             Command::RefreshScript(id) => self.refresh_script(id),
             Command::DeleteScript(id) => self.delete_script(id),
             Command::ViewFinalRules => self.view_final_rules(),
