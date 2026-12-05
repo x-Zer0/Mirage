@@ -25,6 +25,7 @@ pub mod recovery;
 mod reload;
 mod runtime;
 mod script_actions;
+mod script_draft;
 mod script_status;
 mod session;
 pub mod settings;
@@ -109,6 +110,8 @@ struct AppCore {
     /// `overrides/scripts.json` as saved: the global ordered override-script
     /// list (routing-override-subscriptions.md §6.1).
     scripts: crate::overrides::scripts::ScriptsFile,
+    /// Uncommitted list edits and downloaded additions; never used by the runtime.
+    scripts_draft: script_draft::ScriptDraft,
     /// Zero until the script index has been loaded successfully.
     scripts_revision: i32,
     /// Only the latest preview for the current inputs may open the dialog.

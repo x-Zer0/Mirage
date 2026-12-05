@@ -3,14 +3,14 @@
 //! "保存并应用": save the ordered list → compose candidate → `mihomo -t` →
 //! hot reload on success; keep running combination + notice on failure.
 //! "刷新": re-download one script's body, keeping position and enabled state.
-//! "删除": persist the remaining list, remove the content file, then recompose.
+//! Additions, switches, ordering and deletions stay in the draft until saved.
 
 use super::state::{Notice, RuntimeStatus};
 use super::{AppCore, Internal, error_notice, info_notice};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::domain::model::{DEFAULT_SUBSCRIPTION_UA, EgressPolicy, now};
 use crate::domain::redact::{SecretString, redact_log};
-use crate::overrides::scripts::{self, ScriptEntry, ScriptId, ScriptUiEntry, ScriptsFile};
+use crate::overrides::scripts::{self, ScriptEntry, ScriptId, ScriptsFile};
 use crate::subscriptions::fetch::{Descriptor, download};
 use reqwest::Url;
 
@@ -35,15 +35,85 @@ impl AppCore {
     }
 
     /// "保存并应用": commit the draft list and hot-reload if connected.
-    pub(super) fn save_scripts(&mut self, revision: i32, entries: Vec<ScriptUiEntry>) {
-        let Some(new_file) = self.merge_ui_entries(revision, entries) else {
-            self.view.notice = Some(Notice::error(
-                "脚本列表尚未加载或已变更，请核对最新列表后重新保存".into(),
-            ));
+    pub(super) fn save_scripts(&mut self) {
+        if self.scripts_revision == 0 {
             return;
+        }
+        if !self.scripts_draft.downloads.is_empty() {
+            self.view.notice = Some(info_notice("请等待脚本下载完成后再保存"));
+            return;
+        }
+        if !self.scripts_draft.dirty(&self.scripts) {
+            if self.view.scripts.retry {
+                self.apply_saved_scripts("重新应用已保存的覆写脚本");
+            }
+            return;
+        }
+        let mut file = ScriptsFile {
+            scripts: self.scripts_draft.rows(&self.scripts),
         };
-        if self.commit_scripts(new_file, true) {
-            self.apply_saved_scripts("覆写脚本已保存");
+        let added: Vec<_> = file
+            .scripts
+            .iter()
+            .filter(|entry| !self.scripts.scripts.iter().any(|s| s.id == entry.id))
+            .map(|entry| entry.url_secret.clone())
+            .collect();
+        let removed: Vec<_> = self
+            .scripts
+            .scripts
+            .iter()
+            .filter(|entry| !file.scripts.iter().any(|s| s.id == entry.id))
+            .map(|entry| entry.url_secret.clone())
+            .collect();
+        if let Err(error) = self.persist_script_draft(&mut file) {
+            for key in added {
+                self.remove_script_url(&key);
+            }
+            scripts::prune_content(&self.layout, &self.scripts);
+            self.view.notice = Some(error_notice(&error));
+            return;
+        }
+        self.scripts = file;
+        self.scripts_draft.reset();
+        self.scripts_revision = self.scripts_revision.checked_add(1).unwrap_or(1);
+        scripts::prune_content(&self.layout, &self.scripts);
+        self.apply_saved_scripts("覆写脚本已保存");
+        for key in removed {
+            self.remove_script_url(&key);
+        }
+    }
+
+    fn persist_script_draft(&self, file: &mut ScriptsFile) -> AppResult<()> {
+        for entry in &mut file.scripts {
+            if !self
+                .scripts
+                .scripts
+                .iter()
+                .any(|saved| saved.id == entry.id)
+            {
+                entry.persist_content(&self.layout)?;
+                entry.store_url(&self.secrets)?;
+            }
+        }
+        scripts::save(&self.layout, file)
+    }
+
+    pub(super) fn reset_scripts(&mut self) {
+        self.scripts_draft.reset();
+        self.refresh_scripts_view();
+    }
+
+    pub(super) fn toggle_script(&mut self, id: &str, enabled: bool) {
+        if self.scripts_revision > 0 {
+            self.scripts_draft.toggle(&self.scripts, id, enabled);
+            self.refresh_scripts_view();
+        }
+    }
+
+    pub(super) fn move_script(&mut self, id: &str, delta: i32) {
+        if self.scripts_revision > 0 {
+            self.scripts_draft.move_entry(&self.scripts, id, delta);
+            self.refresh_scripts_view();
         }
     }
 
@@ -75,105 +145,77 @@ impl AppCore {
                     .map(|content| (entry, content)),
                 Err(e) => Err(e),
             };
-            Internal::ScriptDownloaded {
-                existing_id: Some(id),
-                name,
-                result,
-            }
+            Internal::ScriptDownloaded { id, name, result }
         });
     }
 
     pub(super) fn on_script_downloaded(
         &mut self,
-        existing_id: Option<ScriptId>,
+        id: ScriptId,
         name: String,
         result: AppResult<(ScriptEntry, String)>,
     ) {
-        if let Some(ref id) = existing_id {
-            self.scripts_fetching.remove(id);
-            if !self.scripts.scripts.iter().any(|s| &s.id == id) {
-                // A refresh may finish after the entry was deleted.
-                self.refresh_scripts_view();
-                return;
-            }
+        if self.scripts_draft.downloads.remove(&id) {
+            self.on_script_added(name, result);
+            return;
+        }
+        if !self.scripts_fetching.remove(&id) || !self.scripts.scripts.iter().any(|s| s.id == id) {
+            // Ignore cancelled additions and refreshes of committed deletions.
+            return;
         }
         match result.and_then(|(entry, source)| self.save_download(entry, source)) {
             Ok(false) => {}
             Ok(true) => {
-                let action = if existing_id.is_some() {
-                    "已刷新"
-                } else {
-                    "已添加"
-                };
-                self.apply_saved_scripts(&format!("脚本「{name}」{action}"));
+                self.apply_saved_scripts(&format!("脚本「{name}」已刷新"));
             }
             Err(e) => {
                 // Record error on the entry without removing it.
                 let err_msg = redact_log(&e.user_message()).into_owned();
-                if let Some(id) = existing_id.as_ref() {
-                    if let Some(entry) = self.scripts.scripts.iter_mut().find(|s| &s.id == id) {
-                        entry.last_fetched = Some(now());
-                        entry.last_error = Some(err_msg.clone());
-                    }
-                    if let Err(save_error) = scripts::save(&self.layout, &self.scripts) {
-                        tracing::warn!(error = %save_error, "script fetch record save failed");
-                    }
-                    self.refresh_scripts_view();
+                if let Some(entry) = self.scripts.scripts.iter_mut().find(|s| s.id == id) {
+                    entry.last_fetched = Some(now());
+                    entry.last_error = Some(err_msg.clone());
                 }
+                if let Err(save_error) = scripts::save(&self.layout, &self.scripts) {
+                    tracing::warn!(error = %save_error, "script fetch record save failed");
+                }
+                self.refresh_scripts_view();
                 self.view.notice =
                     Some(Notice::error(format!("脚本「{name}」下载失败：{err_msg}")));
             }
         }
     }
 
+    fn on_script_added(&mut self, name: String, result: AppResult<(ScriptEntry, String)>) {
+        match result {
+            Ok((mut entry, source)) => {
+                entry.stage_download(source);
+                self.scripts_draft.add(&self.scripts, entry);
+                self.view.notice = Some(info_notice(format!(
+                    "脚本「{name}」已加入草稿，点击“保存并应用”后生效"
+                )));
+            }
+            Err(error) => self.view.notice = Some(error_notice(&error)),
+        }
+        self.refresh_scripts_view();
+    }
+
     fn save_download(&mut self, entry: ScriptEntry, source: String) -> AppResult<bool> {
         let mut updated = self.scripts.scripts.clone();
-        let new_key = match updated.iter_mut().find(|saved| saved.id == entry.id) {
-            Some(saved) => {
-                saved.store_download(&self.layout, source)?;
-                None
-            }
-            None => {
-                if updated.len() >= scripts::MAX_SCRIPTS {
-                    return Err(AppError::new(
-                        AppErrorKind::InvalidInput,
-                        STAGE,
-                        "脚本列表已满",
-                    ));
-                }
-                let mut entry = entry;
-                entry.store_download(&self.layout, source)?;
-                if let Err(e) = entry.store_url(&self.secrets) {
-                    self.remove_script_url(&entry.url_secret);
-                    scripts::prune_content(&self.layout, &self.scripts);
-                    return Err(e);
-                }
-                let key = entry.url_secret.clone();
-                updated.insert(0, entry);
-                Some(key)
-            }
+        let Some(saved) = updated.iter_mut().find(|saved| saved.id == entry.id) else {
+            return Ok(false);
         };
-        let committed = self.commit_scripts(ScriptsFile { scripts: updated }, new_key.is_some());
+        saved.store_download(&self.layout, source)?;
+        let committed = self.commit_scripts(ScriptsFile { scripts: updated });
         scripts::prune_content(&self.layout, &self.scripts);
-        if !committed && let Some(key) = new_key {
-            self.remove_script_url(&key);
-        }
         Ok(committed)
     }
 
-    /// Remove a script entry and its cached body, then recompose.
+    /// Deletion affects only the draft until SaveScripts commits it.
     pub(super) fn delete_script(&mut self, id: String) {
-        let Some(pos) = self.scripts.scripts.iter().position(|s| s.id == id) else {
-            return;
-        };
-        let mut remaining = self.scripts.scripts.clone();
-        let removed = remaining.remove(pos);
-        if !self.commit_scripts(ScriptsFile { scripts: remaining }, true) {
-            return;
+        if self.scripts_revision > 0 {
+            self.scripts_draft.delete(&self.scripts, &id);
+            self.refresh_scripts_view();
         }
-        scripts::prune_content(&self.layout, &self.scripts);
-        self.apply_saved_scripts("脚本已删除");
-        self.remove_script_url(&removed.url_secret);
     }
 
     fn remove_script_url(&mut self, key: &str) {
@@ -188,7 +230,7 @@ impl AppCore {
     // -----------------------------------------------------------------------
 
     /// Commit storage before changing the saved list in memory or in the UI.
-    fn commit_scripts(&mut self, file: ScriptsFile, list_changed: bool) -> bool {
+    fn commit_scripts(&mut self, file: ScriptsFile) -> bool {
         if self.scripts_revision == 0 {
             self.view.notice = Some(Notice::error("脚本列表读取失败，请修复后重启".into()));
             return false;
@@ -199,9 +241,6 @@ impl AppCore {
             return false;
         }
         self.scripts = file;
-        if list_changed {
-            self.scripts_revision = self.scripts_revision.checked_add(1).unwrap_or(1);
-        }
         self.refresh_scripts_view();
         true
     }
@@ -230,7 +269,7 @@ impl AppCore {
         self.view.notice = Some(info_notice(format!("{action}，{tail}")));
     }
 
-    /// Rebuild `ScriptsView` from `self.scripts` and push to `self.view`.
+    /// Show the draft alongside the status of the saved runtime configuration.
     pub(super) fn refresh_scripts_view(&mut self) {
         use super::state::ScriptRowState;
         let selected = self.profiles.selected();
@@ -241,33 +280,27 @@ impl AppCore {
         let status = selected.map_or_else(
             || "尚未选择配置，待校验".to_owned(),
             |p| {
-                let mut text = format!("{} · {combination}", p.name);
+                let mut text = format!("已保存配置：{} · {combination}", p.name);
                 if let Some(error) = error {
                     text.push_str(&format!(" · {}", error.user_message()));
                 }
                 text
             },
         );
+        let dirty = self.scripts_draft.dirty(&self.scripts);
+        let retry = error.is_some()
+            || current.as_ref().is_some_and(|checked| {
+                self.failed_overlay
+                    .as_ref()
+                    .is_some_and(|(user, key)| user == &checked.user && key == &checked.scripts_key)
+            });
         let rows: Vec<ScriptRowState> = self
-            .scripts
-            .scripts
+            .scripts_draft
+            .rows(&self.scripts)
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let status = if !s.enabled {
-                    "已停用".into()
-                } else if self.scripts_fetching.contains(&s.id) {
-                    "正在刷新…".into()
-                } else if let Some(err) = &s.last_error {
-                    format!("失败：{err}")
-                } else if let Some(err) = error.filter(|err| err.script_id.as_ref() == Some(&s.id))
-                {
-                    format!("失败：{}", err.user_message())
-                } else if s.content_sha256.is_some() {
-                    combination.into()
-                } else {
-                    "未下载".into()
-                };
+                let status = self.script_row_status(s, combination, error, dirty);
                 let status_level = if status.starts_with("失败") || status == "校验失败" {
                     2
                 } else if status == "已应用" || status == "已校验，待连接" {
@@ -284,6 +317,7 @@ impl AppCore {
                     status,
                     status_level,
                     fetching: self.scripts_fetching.contains(&s.id),
+                    saved: self.scripts.scripts.iter().any(|saved| saved.id == s.id),
                 }
             })
             .collect();
@@ -291,41 +325,61 @@ impl AppCore {
             rows,
             status,
             revision: self.scripts_revision,
+            dirty,
+            downloading: !self.scripts_draft.downloads.is_empty(),
+            retry: retry
+                && !matches!(
+                    self.view.runtime,
+                    RuntimeStatus::Starting | RuntimeStatus::Restarting | RuntimeStatus::Reloading
+                ),
             ..Default::default()
         };
         self.view_dirty = true;
     }
 
-    fn merge_ui_entries(&self, revision: i32, ui: Vec<ScriptUiEntry>) -> Option<ScriptsFile> {
-        if revision <= 0 || revision > self.scripts_revision {
-            return None;
+    fn script_row_status(
+        &self,
+        entry: &ScriptEntry,
+        combination: &str,
+        error: Option<&AppError>,
+        dirty: bool,
+    ) -> String {
+        let saved = self.scripts.scripts.iter().find(|s| s.id == entry.id);
+        if saved.is_none() {
+            "新增待保存".into()
+        } else if saved.is_some_and(|s| s.enabled != entry.enabled) {
+            if entry.enabled {
+                "启用待保存"
+            } else {
+                "停用待保存"
+            }
+            .into()
+        } else if dirty {
+            "组合待保存".into()
+        } else if !entry.enabled {
+            "已停用".into()
+        } else if self.scripts_fetching.contains(&entry.id) {
+            "正在刷新…".into()
+        } else if let Some(err) = &entry.last_error {
+            format!("失败：{err}")
+        } else if let Some(err) = error.filter(|err| err.script_id.as_ref() == Some(&entry.id)) {
+            format!("失败：{}", err.user_message())
+        } else if entry.content_sha256.is_some() {
+            combination.into()
+        } else {
+            "未下载".into()
         }
-        let mut scripts = self.scripts.scripts.clone();
-        let ids: std::collections::HashSet<_> = ui.iter().map(|e| e.id.as_str()).collect();
-        if ids.len() != ui.len()
-            || (revision == self.scripts_revision
-                && (ids.len() != scripts.len()
-                    || scripts.iter().any(|s| !ids.contains(s.id.as_str()))))
-        {
-            return None;
-        }
-        scripts::apply_draft(
-            &mut scripts,
-            &ui,
-            |s| &s.id,
-            |s, enabled| s.enabled = enabled,
-        );
-        Some(ScriptsFile { scripts })
     }
 
-    /// Add a new script: download → validate → write content → insert at the
-    /// top of the list (enabled).  On success, auto-apply when connected.
+    /// Download and validate into memory; SaveScripts persists and applies it.
     pub(super) fn add_script(&mut self, name: String, url: SecretString, interval_hours: u32) {
         if self.scripts_revision == 0 {
             self.view.notice = Some(Notice::error("脚本列表未能加载，请先恢复索引文件".into()));
             return;
         }
-        if self.scripts.scripts.len() >= scripts::MAX_SCRIPTS {
+        if self.scripts_draft.rows(&self.scripts).len() + self.scripts_draft.downloads.len()
+            >= scripts::MAX_SCRIPTS
+        {
             self.view.notice = Some(Notice::error(format!(
                 "最多 {} 个覆写脚本",
                 scripts::MAX_SCRIPTS
@@ -348,6 +402,8 @@ impl AppCore {
             }
         };
         let entry = ScriptEntry::new(name.clone(), &url, interval_hours);
+        let id = entry.id.clone();
+        self.scripts_draft.downloads.insert(id.clone());
         let egress = self.settings.provider_egress;
         let core_port = self.running.as_ref().map(|r| r.mixed_port);
         let permits = self.fetch_permits.clone();
@@ -358,11 +414,7 @@ impl AppCore {
             let result = download_script(url, &name, egress, core_port)
                 .await
                 .map(|content| (entry, content));
-            Internal::ScriptDownloaded {
-                existing_id: None,
-                name,
-                result,
-            }
+            Internal::ScriptDownloaded { id, name, result }
         });
     }
 }

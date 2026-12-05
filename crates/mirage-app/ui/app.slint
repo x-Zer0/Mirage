@@ -161,10 +161,14 @@ export component MainWindow inherits Window {
     // Script override properties and callbacks.
     in property <[ScriptRow]> script-rows;
     in property <bool> scripts-saving;
+    in property <bool> scripts-dirty;
+    in property <bool> scripts-downloading;
+    in property <bool> scripts-retry;
     in property <string> scripts-status;
     in property <int> scripts-revision;
     callback add-script();
-    callback save-scripts(int);        // Revision of the displayed draft list
+    callback save-scripts();
+    callback reset-scripts();
     callback refresh-script(string);   // id
     callback delete-script(string);    // id
     callback toggle-script(string, bool);  // id, enabled
@@ -202,6 +206,7 @@ export component MainWindow inherits Window {
     private property <int> profile-drawer-dismissed-count: 0;
     private property <ProfileRow> delete-target;
     private property <int> rule-delete-index: -1;
+    private property <ScriptRow> script-delete-target;
 
     public function close-account-login() {
         account-dialog.close();
@@ -427,11 +432,18 @@ export component MainWindow inherits Window {
                 save-rules(enabled, yaml-mode, text) => { root.save-rules(enabled, yaml-mode, text); }
                 script-rows: root.script-rows;
                 scripts-saving: root.scripts-saving;
+                scripts-dirty: root.scripts-dirty;
+                scripts-downloading: root.scripts-downloading;
+                scripts-retry: root.scripts-retry;
                 scripts-status: root.scripts-status;
                 scripts-revision: root.scripts-revision;
-                save-scripts => { root.save-scripts(root.scripts-revision); }
+                save-scripts => { root.save-scripts(); }
+                reset-scripts => { root.reset-scripts(); }
                 refresh-script(id) => { root.refresh-script(id); }
-                delete-script(id) => { root.delete-script(id); }
+                delete-script(script) => {
+                    root.script-delete-target = script;
+                    script-delete-dialog.show();
+                }
                 view-final-rules => { root.view-final-rules(); }
                 toggle-script(id, on) => { root.toggle-script(id, on); }
                 move-script(id, d) => { root.move-script(id, d); }
@@ -659,7 +671,7 @@ export component MainWindow inherits Window {
     final-rules-dialog := Overlay {
         width: root.width;
         height: root.height;
-        title: "最终规则预览";
+        title: "最终规则预览（已保存）";
         panel-width: 760px;
         Text {
             text: "按已保存的脚本与附加规则合成；规则顺序与内核最终配置一致。";
@@ -686,14 +698,14 @@ export component MainWindow inherits Window {
         VerticalLayout {
             spacing: 12px;
             Text {
-                text: "输入脚本名称与直链地址。脚本需为 JavaScript 文件，定义 main(config) 函数并返回配置对象；下载成功后自动插入列表顶部并默认启用。";
+                text: "输入脚本名称与直链地址。脚本需为 JavaScript 文件，定义 main(config) 函数并返回配置对象；下载成功后加入草稿顶部并默认勾选，点击“保存并应用”后生效。";
                 color: Theme.text-muted;
                 font-size: 12px;
                 wrap: word-wrap;
             }
             LineEdit {
                 text <=> root.sd-name;
-                placeholder-text: "脚本名称，如 MyClash 全量版";
+                placeholder-text: "脚本名称";
                 accessible-label: "脚本名称";
             }
             LineEdit {
@@ -738,6 +750,40 @@ export component MainWindow inherits Window {
                         root.add-script-submit(root.sd-name, root.sd-url, root.sd-interval.to-float());
                         script-add-dialog.close();
                     }
+                }
+            }
+        }
+    }
+    script-delete-dialog := Overlay {
+        width: root.width;
+        height: root.height;
+        title: "删除覆写脚本";
+        panel-width: 440px;
+        show-close: false;
+        init => { cancel-script-delete.focus(); }
+        Text {
+            text: "确定删除“" + root.script-delete-target.name + "”？";
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.script-delete-target.saved
+                ? "确认后仅从当前草稿中移除此脚本，点击“保存并应用”后生效。保存前可通过“撤销更改”恢复上次保存的列表。"
+                : "此脚本尚未保存，确认后将从当前草稿中移除，不影响已保存的列表。";
+            color: Theme.text-muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            cancel-script-delete := Button { text: "取消"; clicked => { script-delete-dialog.close(); } }
+            Button {
+                text: "确认删除";
+                enabled: root.scripts-revision > 0 && !root.scripts-saving;
+                clicked => {
+                    root.delete-script(root.script-delete-target.id);
+                    script-delete-dialog.close();
                 }
             }
         }

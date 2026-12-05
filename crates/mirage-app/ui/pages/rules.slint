@@ -19,6 +19,7 @@ export struct ScriptRow {
     id: string,
     priority: int,
     enabled: bool,
+    saved: bool,
     name: string,
     /// Host part of the URL — never the full URL (privacy).
     url-host: string,
@@ -352,16 +353,20 @@ component ScriptsTab inherits VerticalLayout {
     in property <[ScriptRow]> rows;
     in property <string> status;
     in property <bool> saving;
+    in property <bool> dirty;
+    in property <bool> downloading;
+    in property <bool> retry;
     // Zero until the script index is writable.
     in property <int> revision;
     callback add-script();
     callback toggle-script(string, bool);
     callback move-script(string, int);  // id, delta (-1 up / +1 down)
     callback refresh-script(string);
-    callback delete-script(string);
+    callback delete-script(ScriptRow);
     callback view-final-rules();
-    // "保存并应用" collects the working draft from the bridge and sends it.
+    // "保存并应用" commits the working draft held by the actor.
     callback save-scripts();
+    callback reset-scripts();
 
     min-height: 0px;
     spacing: 12px;
@@ -396,6 +401,13 @@ component ScriptsTab inherits VerticalLayout {
         wrap: word-wrap;
         vertical-stretch: 0;
     }
+    Text {
+        text: (root.dirty ? "有未保存的更改。" : "") + "添加、启停、排序、删除均需点击“保存并应用”后生效。";
+        color: root.dirty ? Theme.text : Theme.text-muted;
+        font-size: 12px;
+        wrap: word-wrap;
+        vertical-stretch: 0;
+    }
     if root.revision > 0: Text {
         text: root.status;
         color: Theme.text;
@@ -405,8 +417,11 @@ component ScriptsTab inherits VerticalLayout {
         overflow: elide;
     }
     if root.rows.length == 0: Text {
-        text: root.revision == 0 ? "脚本列表尚未加载" : "暂无覆写脚本。点击右上角“添加脚本”输入名称和脚本地址。";
+        text: root.revision == 0 ? "脚本列表尚未加载"
+            : root.dirty ? "草稿已清空，点击“保存并应用”后移除全部脚本，也可撤销更改。"
+            : "暂无覆写脚本。点击右上角“添加脚本”输入名称和脚本地址。";
         color: Theme.text-muted;
+        wrap: word-wrap;
         horizontal-alignment: center;
         vertical-alignment: center;
         vertical-stretch: 1;
@@ -477,7 +492,7 @@ component ScriptsTab inherits VerticalLayout {
                     y: 10px;
                     icon: @image-url("../../assets/icons/lucide/refresh-cw.svg");
                     label: "刷新";
-                    enabled: root.revision > 0 && !row.fetching && !root.saving;
+                    enabled: root.revision > 0 && row.saved && !row.fetching && !root.saving;
                     clicked => { root.refresh-script(row.id); }
                 }
                 IconButton {
@@ -485,7 +500,7 @@ component ScriptsTab inherits VerticalLayout {
                     icon: @image-url("../../assets/icons/lucide/trash-2.svg");
                     label: "删除";
                     enabled: root.revision > 0 && !root.saving;
-                    clicked => { root.delete-script(row.id); }
+                    clicked => { root.delete-script(row); }
                 }
             }
             Rectangle {
@@ -500,17 +515,23 @@ component ScriptsTab inherits VerticalLayout {
         alignment: end;
         vertical-stretch: 0;
         Button {
-            text: "查看最终规则";
+            text: "查看已保存规则";
             enabled: !root.saving;
             clicked => { root.view-final-rules(); }
         }
         Button {
-            text: root.saving ? "正在校验…" : "保存并应用";
+            text: "撤销更改";
+            enabled: root.revision > 0 && (root.dirty || root.downloading) && !root.saving;
+            clicked => { root.reset-scripts(); }
+        }
+        Button {
+            text: root.saving ? "正在校验…" : root.downloading ? "正在下载…"
+                : !root.dirty && root.retry ? "重试应用" : "保存并应用";
             primary: true;
-            enabled: root.revision > 0 && !root.saving;
+            enabled: root.revision > 0 && (root.dirty || root.retry) && !root.downloading && !root.saving;
             icon: @image-url("../../assets/icons/lucide/check.svg");
             colorize-icon: true;
-            clicked => { root.save-scripts(); }  // Bridge serialises draft.
+            clicked => { root.save-scripts(); }
         }
     }
 }
@@ -547,15 +568,19 @@ export component RulesPage inherits VerticalLayout {
     // --- Override-script tab ---
     in property <[ScriptRow]> script-rows;
     in property <bool> scripts-saving;
+    in property <bool> scripts-dirty;
+    in property <bool> scripts-downloading;
+    in property <bool> scripts-retry;
     in property <string> scripts-status;
     in property <int> scripts-revision;
     callback add-script();
     callback toggle-script(string, bool);
     callback move-script(string, int);
     callback refresh-script(string);
-    callback delete-script(string);
+    callback delete-script(ScriptRow);
     callback view-final-rules();
     callback save-scripts();
+    callback reset-scripts();
 
     min-width: 0px;
     min-height: 0px;
@@ -605,14 +630,18 @@ export component RulesPage inherits VerticalLayout {
         vertical-stretch: 1;
         rows: root.script-rows;
         saving: root.scripts-saving;
+        dirty: root.scripts-dirty;
+        downloading: root.scripts-downloading;
+        retry: root.scripts-retry;
         status: root.scripts-status;
         revision: root.scripts-revision;
         add-script => { root.add-script(); }
         toggle-script(id, on) => { root.toggle-script(id, on); }
         move-script(id, d) => { root.move-script(id, d); }
         refresh-script(id) => { root.refresh-script(id); }
-        delete-script(id) => { root.delete-script(id); }
+        delete-script(script) => { root.delete-script(script); }
         view-final-rules => { root.view-final-rules(); }
         save-scripts => { root.save-scripts(); }
+        reset-scripts => { root.reset-scripts(); }
     }
 }

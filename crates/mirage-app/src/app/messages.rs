@@ -75,22 +75,21 @@ pub enum Command {
     CopyProfileUrl(String),
     UpdateGeodata,
     // --- Override-script commands (routing-override-subscriptions.md) ---
-    /// Add a new script: download body → validate → save → insert at top.
+    /// Download and validate a new script, then insert it into the draft.
     AddScript {
         name: String,
         url: SecretString,
         /// 0 = manual refresh only.
         interval_hours: u32,
     },
-    /// "保存并应用": save the full ordered script list and compose against the
-    /// running config.  `entries` is the UI's draft (index 0 = highest priority).
-    SaveScripts {
-        revision: i32,
-        entries: Vec<crate::overrides::scripts::ScriptUiEntry>,
-    },
+    /// Commit the actor's ordered draft and apply it to the current configuration.
+    SaveScripts,
+    ResetScripts,
+    ToggleScript(String, bool),
+    MoveScript(String, i32),
     /// Re-download one script's body, keeping its position and enabled state.
     RefreshScript(String),
-    /// Remove a script and its cached body, then recompose if connected.
+    /// Remove a script from the draft; persistence waits for SaveScripts.
     DeleteScript(String),
     /// "查看最终规则": compose the active revision with scripts and return the
     /// final rules list as a notification text.  Fire-and-forget UI action.
@@ -196,8 +195,8 @@ pub(super) enum Internal {
     // --- Override-script completions ---
     ScriptsChecked(u64, super::script_status::ScriptCheck, Result<(), AppError>),
     ScriptDownloaded {
-        /// None = new entry; Some(id) = refresh of an existing one.
-        existing_id: Option<crate::overrides::scripts::ScriptId>,
+        /// Matched against pending additions or saved-script refreshes.
+        id: crate::overrides::scripts::ScriptId,
         name: String,
         result: Result<(crate::overrides::scripts::ScriptEntry, String), AppError>,
     },

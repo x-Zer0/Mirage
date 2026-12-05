@@ -124,6 +124,7 @@ impl AppCore {
             hosts,
             rules,
             scripts,
+            scripts_draft: Default::default(),
             scripts_revision,
             final_rules_request: 0,
             scripts_fetching: HashSet::new(),

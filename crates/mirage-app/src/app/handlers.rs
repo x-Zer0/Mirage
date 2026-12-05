@@ -61,7 +61,10 @@ impl AppCore {
             } => self.set_update_policy(&id, interval_hours, egress),
             Command::CopyProfileUrl(id) => self.copy_profile_url(&id),
             Command::UpdateGeodata => self.update_geodata(),
-            Command::SaveScripts { revision, entries } => self.save_scripts(revision, entries),
+            Command::SaveScripts => self.save_scripts(),
+            Command::ResetScripts => self.reset_scripts(),
+            Command::ToggleScript(id, enabled) => self.toggle_script(&id, enabled),
+            Command::MoveScript(id, delta) => self.move_script(&id, delta),
             Command::RefreshScript(id) => self.refresh_script(id),
             Command::DeleteScript(id) => self.delete_script(id),
             Command::ViewFinalRules => self.view_final_rules(),
@@ -202,11 +205,9 @@ impl AppCore {
             Internal::ScriptsChecked(request, checked, result) => {
                 self.on_scripts_checked(request, checked, result)
             }
-            Internal::ScriptDownloaded {
-                existing_id,
-                name,
-                result,
-            } => self.on_script_downloaded(existing_id, name, result),
+            Internal::ScriptDownloaded { id, name, result } => {
+                self.on_script_downloaded(id, name, result)
+            }
             Internal::FinalRulesReady(request, checked, result) => {
                 self.on_final_rules_ready(request, checked, result)
             }

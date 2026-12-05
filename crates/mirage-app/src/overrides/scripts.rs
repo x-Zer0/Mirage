@@ -106,14 +106,25 @@ impl ScriptEntry {
         Ok(())
     }
 
-    pub fn store_download(&mut self, layout: &Layout, text: String) -> AppResult<()> {
-        let sha = sha256_hex(text.as_bytes());
-        let (version, _) = body_paths(layout, &self.id, &sha)?;
-        atomic::write(&version, text.as_bytes()).map_err(|e| AppError::storage(STAGE, e))?;
-        self.content_sha256 = Some(sha);
+    /// New additions keep both source and URL in memory until the draft is saved.
+    pub fn stage_download(&mut self, text: String) {
+        self.content_sha256 = Some(sha256_hex(text.as_bytes()));
         self.source = Some(text.into());
         self.last_fetched = Some(now());
         self.last_error = None;
+    }
+
+    pub fn persist_content(&self, layout: &Layout) -> AppResult<()> {
+        let (source, sha) = self.read_content(layout)?;
+        let (version, _) = body_paths(layout, &self.id, sha)?;
+        atomic::write(&version, source.as_bytes()).map_err(|e| AppError::storage(STAGE, e))
+    }
+
+    pub fn store_download(&mut self, layout: &Layout, text: String) -> AppResult<()> {
+        let mut downloaded = self.clone();
+        downloaded.stage_download(text);
+        downloaded.persist_content(layout)?;
+        *self = downloaded;
         Ok(())
     }
 
@@ -281,31 +292,11 @@ fn is_body_file(path: &Path) -> bool {
     Uuid::parse_str(id).is_ok() && sha.is_none_or(valid_sha)
 }
 
-/// The script editor owns only the switches and relative order of visible IDs.
+/// A draft records membership, switches and order separately from saved content.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptUiEntry {
     pub id: ScriptId,
     pub enabled: bool,
-}
-
-/// New downloads stay at the top, and deleted IDs never re-enter the list.
-pub fn apply_draft<T>(
-    rows: &mut [T],
-    draft: &[ScriptUiEntry],
-    id: impl Fn(&T) -> &str,
-    set_enabled: impl Fn(&mut T, bool),
-) {
-    let positions: std::collections::HashMap<_, _> = draft
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| (entry.id.as_str(), (i, entry.enabled)))
-        .collect();
-    rows.sort_by_key(|row| positions.get(id(row)).map(|(position, _)| *position));
-    for row in rows {
-        if let Some(&(_, enabled)) = positions.get(id(row)) {
-            set_enabled(row, enabled);
-        }
-    }
 }
 
 /// Build the execution-order script list for a `ScriptsFile`'s enabled entries.

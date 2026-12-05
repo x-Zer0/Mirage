@@ -278,6 +278,8 @@ pub struct ScriptRowState {
     /// 0 neutral, 1 ok, 2 error.
     pub status_level: i32,
     pub fetching: bool,
+    /// False for downloaded additions that have not been committed yet.
+    pub saved: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -286,6 +288,9 @@ pub struct ScriptsView {
     pub status: String,
     /// Save+apply in flight.
     pub saving: bool,
+    pub dirty: bool,
+    pub downloading: bool,
+    pub retry: bool,
     /// Zero on the initial snapshot and when the saved index could not be loaded.
     pub revision: i32,
 }
