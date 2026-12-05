@@ -41,7 +41,7 @@ impl AppCore {
         if self.profiles.selected_id().is_some_and(|p| p == id) {
             return;
         }
-        if self.require_binary().is_none() {
+        if !self.require_script_index() || self.require_binary().is_none() {
             return;
         }
         let Some(req) = self
@@ -197,7 +197,7 @@ impl AppCore {
                     }
                     Err(error) => {
                         self.reject_profile_switch(&checked.profile_id, &error);
-                        self.restore_after_switch(generation, Some(running), previous, error);
+                        self.restore_snapshot(generation, Some(running), previous.ok_or(error));
                     }
                 }
                 return;
@@ -213,15 +213,25 @@ impl AppCore {
         let reason = failure.unwrap_or_else(|| {
             AppError::new(AppErrorKind::Cancelled, STAGE, "切换目标或配置已变化")
         });
-        self.restore_after_switch(generation, target, previous, reason);
+        self.restore_snapshot(generation, target, previous.ok_or(reason));
     }
 
-    fn restore_after_switch(
+    pub(super) fn restart_previous_yaml(&mut self, yaml: String) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        let snapshot = runtime::previous_start(&running, yaml);
+        self.view.groups.clear();
+        self.switch_in_flight = true;
+        let generation = self.begin_start();
+        self.restore_snapshot(generation, Some(running), Ok(snapshot));
+    }
+
+    fn restore_snapshot(
         &mut self,
         generation: u64,
         target: Option<Running>,
-        previous: Option<PreparedStart>,
-        error: AppError,
+        previous: AppResult<PreparedStart>,
     ) {
         let layout = self.layout.clone();
         let binary = self.binary.clone();
@@ -230,10 +240,15 @@ impl AppCore {
                 runtime::stop(target, &layout).await;
             }
             let result = match (binary, previous) {
-                (Some(binary), Some(previous)) => {
+                (Some(binary), Ok(previous)) => {
                     runtime::start_prepared(&layout, &binary, generation, previous).await
                 }
-                _ => Err(error),
+                (_, Err(error)) => Err(error),
+                (None, _) => Err(AppError::new(
+                    AppErrorKind::CoreBinaryInvalid,
+                    STAGE,
+                    "无法恢复内核",
+                )),
             };
             Internal::ProfileSwitchRestored(generation, Box::new(result))
         });
@@ -249,8 +264,29 @@ impl AppCore {
             return;
         }
         self.switch_in_flight = false;
-        self.connection_source = "恢复切换前的配置";
-        self.on_started(generation, result);
+        self.connection_source = "恢复上次成功的配置";
+        match result {
+            Ok(running) => self.on_started(generation, Ok(running)),
+            Err(error) => {
+                self.cancel_queued_revision();
+                self.release_sysproxy();
+                self.update_tun_state(false);
+                self.connected_since = None;
+                self.view.connected_seconds = 0;
+                let name = self
+                    .profiles
+                    .selected_id()
+                    .map(|id| self.profile_log_name(id))
+                    .unwrap_or_default();
+                self.record_operation("恢复配置", &name, "系统", "失败", &error.user_message());
+                self.view.runtime = RuntimeStatus::Failed("恢复配置失败".into());
+                self.view.notice = Some(Notice::error(format!(
+                    "恢复配置失败：{}",
+                    error.user_message()
+                )));
+                self.refresh_scripts_view();
+            }
+        }
     }
 
     fn stop_cancelled_switch(&mut self, running: Option<Running>) {

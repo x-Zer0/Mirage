@@ -205,6 +205,8 @@ impl AppCore {
             Internal::ScriptsChecked(request, checked, result) => {
                 self.on_scripts_checked(request, checked, result)
             }
+            Internal::RefreshChecked(result) => self.on_refresh_checked(*result),
+            Internal::RefreshApplied(result) => self.on_refresh_applied(*result),
             Internal::ScriptDownloaded { id, name, result } => {
                 self.on_script_downloaded(id, name, result)
             }
@@ -212,6 +214,7 @@ impl AppCore {
                 self.on_final_rules_ready(request, checked, result)
             }
         }
+        self.resume_core_exit();
         self.resume_profile_switch();
     }
 }

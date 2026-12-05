@@ -9,7 +9,7 @@ use super::state::{Notice, RuntimeStatus};
 use super::{AppCore, Internal, error_notice, info_notice};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::domain::model::{DEFAULT_SUBSCRIPTION_UA, EgressPolicy, now};
-use crate::domain::redact::{SecretString, redact_log};
+use crate::domain::redact::SecretString;
 use crate::overrides::scripts::{self, ScriptEntry, ScriptId, ScriptsFile};
 use crate::subscriptions::fetch::{Descriptor, download};
 use reqwest::Url;
@@ -18,6 +18,14 @@ const STAGE: &str = "scripts";
 const MAX_SCRIPT_CONTENT: usize = scripts::MAX_SCRIPT_BYTES;
 
 impl AppCore {
+    pub(super) fn require_script_index(&mut self) -> bool {
+        if let Some(error) = &self.scripts_load_error {
+            self.view.notice = Some(error_notice(error));
+            return false;
+        }
+        true
+    }
+
     /// Uses the subscription scheduler's minute tick and the same refresh path
     /// as manual downloads, including per-id in-flight deduplication.
     pub(super) fn schedule_due_scripts(&mut self) {
@@ -26,7 +34,7 @@ impl AppCore {
             .scripts
             .scripts
             .iter()
-            .filter(|s| s.is_due(at) && !self.scripts_fetching.contains(&s.id))
+            .filter(|s| s.is_due(at) && !self.scripts_fetching.contains_key(&s.id))
             .map(|s| s.id.clone())
             .collect();
         for id in due {
@@ -119,7 +127,7 @@ impl AppCore {
 
     /// Re-download one script's body.
     pub(super) fn refresh_script(&mut self, id: String) {
-        if self.scripts_revision == 0 || self.scripts_fetching.contains(&id) {
+        if self.scripts_revision == 0 || self.scripts_fetching.contains_key(&id) {
             return;
         }
         let Some(entry) = self.scripts.scripts.iter_mut().find(|s| s.id == id) else {
@@ -129,7 +137,8 @@ impl AppCore {
         entry.last_fetched = Some(now());
         let entry = entry.clone();
         let url = self.load_url(&entry.url_secret);
-        self.scripts_fetching.insert(id.clone());
+        self.scripts_fetching
+            .insert(id.clone(), self.refresh_origin());
         self.refresh_scripts_view();
 
         let egress = self.settings.provider_egress;
@@ -159,29 +168,16 @@ impl AppCore {
             self.on_script_added(name, result);
             return;
         }
-        if !self.scripts_fetching.remove(&id) || !self.scripts.scripts.iter().any(|s| s.id == id) {
-            // Ignore cancelled additions and refreshes of committed deletions.
+        if !self.scripts_fetching.contains_key(&id) {
+            // Ignore cancelled additions.
             return;
         }
-        match result.and_then(|(entry, source)| self.save_download(entry, source)) {
-            Ok(false) => {}
-            Ok(true) => {
-                self.apply_saved_scripts(&format!("脚本「{name}」已刷新"));
+        match result {
+            Ok((mut entry, source)) => {
+                entry.stage_download(source);
+                self.queue_script_refresh(entry);
             }
-            Err(e) => {
-                // Record error on the entry without removing it.
-                let err_msg = redact_log(&e.user_message()).into_owned();
-                if let Some(entry) = self.scripts.scripts.iter_mut().find(|s| s.id == id) {
-                    entry.last_fetched = Some(now());
-                    entry.last_error = Some(err_msg.clone());
-                }
-                if let Err(save_error) = scripts::save(&self.layout, &self.scripts) {
-                    tracing::warn!(error = %save_error, "script fetch record save failed");
-                }
-                self.refresh_scripts_view();
-                self.view.notice =
-                    Some(Notice::error(format!("脚本「{name}」下载失败：{err_msg}")));
-            }
+            Err(error) => self.finish_script_refresh(&id, Err(error)),
         }
     }
 
@@ -197,17 +193,6 @@ impl AppCore {
             Err(error) => self.view.notice = Some(error_notice(&error)),
         }
         self.refresh_scripts_view();
-    }
-
-    fn save_download(&mut self, entry: ScriptEntry, source: String) -> AppResult<bool> {
-        let mut updated = self.scripts.scripts.clone();
-        let Some(saved) = updated.iter_mut().find(|saved| saved.id == entry.id) else {
-            return Ok(false);
-        };
-        saved.store_download(&self.layout, source)?;
-        let committed = self.commit_scripts(ScriptsFile { scripts: updated });
-        scripts::prune_content(&self.layout, &self.scripts);
-        Ok(committed)
     }
 
     /// Deletion affects only the draft until SaveScripts commits it.
@@ -228,22 +213,6 @@ impl AppCore {
     // -----------------------------------------------------------------------
     // State helpers
     // -----------------------------------------------------------------------
-
-    /// Commit storage before changing the saved list in memory or in the UI.
-    fn commit_scripts(&mut self, file: ScriptsFile) -> bool {
-        if self.scripts_revision == 0 {
-            self.view.notice = Some(Notice::error("脚本列表读取失败，请修复后重启".into()));
-            return false;
-        }
-        if let Err(e) = scripts::save(&self.layout, &file) {
-            self.refresh_scripts_view();
-            self.view.notice = Some(error_notice(&e));
-            return false;
-        }
-        self.scripts = file;
-        self.refresh_scripts_view();
-        true
-    }
 
     /// The reload pipeline validates once; its completion also picks up saves
     /// made during an earlier start or reload.
@@ -272,12 +241,20 @@ impl AppCore {
     /// Show the draft alongside the status of the saved runtime configuration.
     pub(super) fn refresh_scripts_view(&mut self) {
         use super::state::ScriptRowState;
+        if let Some(error) = &self.scripts_load_error {
+            self.view.scripts = super::state::ScriptsView {
+                status: error.user_message(),
+                ..Default::default()
+            };
+            self.view_dirty = true;
+            return;
+        }
         let selected = self.profiles.selected();
         let current = selected.map(|p| self.script_check(&p.id));
         let (combination, error) = current
             .as_ref()
             .map_or(("待校验", None), |c| self.script_combination_status(c));
-        let status = selected.map_or_else(
+        let mut status = selected.map_or_else(
             || "尚未选择配置，待校验".to_owned(),
             |p| {
                 let mut text = format!("已保存配置：{} · {combination}", p.name);
@@ -287,6 +264,9 @@ impl AppCore {
                 text
             },
         );
+        if self.scripts_revision == 0 {
+            status.push_str("。脚本地址迁移未完成，清单只读。请检查凭据存储和清单后重启 Mirage。");
+        }
         let dirty = self.scripts_draft.dirty(&self.scripts);
         let retry = error.is_some()
             || current.as_ref().is_some_and(|checked| {
@@ -316,7 +296,7 @@ impl AppCore {
                     enabled: s.enabled,
                     status,
                     status_level,
-                    fetching: self.scripts_fetching.contains(&s.id),
+                    fetching: self.scripts_fetching.contains_key(&s.id),
                     saved: self.scripts.scripts.iter().any(|saved| saved.id == s.id),
                 }
             })
@@ -358,7 +338,7 @@ impl AppCore {
             "组合待保存".into()
         } else if !entry.enabled {
             "已停用".into()
-        } else if self.scripts_fetching.contains(&entry.id) {
+        } else if self.scripts_fetching.contains_key(&entry.id) {
             "正在刷新…".into()
         } else if let Some(err) = &entry.last_error {
             format!("失败：{err}")

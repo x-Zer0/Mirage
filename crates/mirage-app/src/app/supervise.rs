@@ -39,6 +39,13 @@ impl AppCore {
         if generation != self.generation {
             return; // expected exit after a stop or a superseded start
         }
+        if self.view.runtime == RuntimeStatus::Reloading
+            && let Some(running) = self.running.as_mut()
+        {
+            // The reload owns the old YAML until it can return a rollback snapshot.
+            running.pending_exit = Some(detail);
+            return;
+        }
         let Some(running) = self.running.take() else {
             return;
         };
@@ -60,6 +67,16 @@ impl AppCore {
         self.reset_delay_tests();
         self.reset_connectivity();
         self.schedule_restart(detail);
+    }
+
+    pub(super) fn resume_core_exit(&mut self) {
+        if self.view.runtime != RuntimeStatus::Reloading
+            && let Some(running) = self.running.as_mut()
+            && let Some(detail) = running.pending_exit.take()
+        {
+            let generation = running.generation;
+            self.on_core_exited(generation, detail);
+        }
     }
 
     /// Next supervised attempt, or give up and withdraw the system proxy.

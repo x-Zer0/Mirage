@@ -31,6 +31,7 @@ const STOP_GRACE: Duration = Duration::from_secs(4);
 
 pub struct Running {
     pub(super) mode_sync: super::settings::ModeSync,
+    pub(super) pending_exit: Option<String>,
     pub generation: u64,
     pub profile_id: ProfileId,
     pub revision: RevisionId,
@@ -89,7 +90,13 @@ pub async fn prepare_start(mut req: pipeline::OverlayCheck) -> AppResult<Prepare
 }
 
 pub fn snapshot_start(layout: &Layout, running: &Running) -> AppResult<PreparedStart> {
-    Ok(PreparedStart {
+    let yaml =
+        std::fs::read_to_string(layout.run_config()).map_err(|e| AppError::storage(STAGE, e))?;
+    Ok(previous_start(running, yaml))
+}
+
+pub fn previous_start(running: &Running, yaml: String) -> PreparedStart {
+    PreparedStart {
         profile_id: running.profile_id.clone(),
         revision: running.revision.clone(),
         mixed_port: running.mixed_port,
@@ -99,11 +106,10 @@ pub fn snapshot_start(layout: &Layout, running: &Running) -> AppResult<PreparedS
         secret: running.secret.clone(),
         user: running.user.clone(),
         scripts_key: running.scripts_key.clone(),
-        yaml: std::fs::read_to_string(layout.run_config())
-            .map_err(|e| AppError::storage(STAGE, e))?,
+        yaml,
         check_lines: running.check_lines.clone(),
         policy_notes: running.policy_notes.clone(),
-    })
+    }
 }
 
 pub async fn start_prepared(
@@ -155,6 +161,7 @@ pub async fn start_prepared(
     restore_selection(layout, &req.profile_id, &controller).await;
     Ok(Running {
         mode_sync: super::settings::ModeSync::Idle,
+        pending_exit: None,
         generation,
         profile_id: req.profile_id,
         revision: req.revision,
@@ -226,13 +233,10 @@ pub struct ReloadRequest {
     pub user: UserOverlay,
     pub candidate: RevisionId,
     pub service: Option<ServiceClient>,
-    /// last_good, written back when the candidate fails (§8 step 9).
-    pub fallback: Option<RevisionId>,
     /// Global ordered override-script list snapshot at reload time.
     pub scripts: Vec<ScriptEntry>,
 }
 
-#[derive(Debug)]
 pub enum ReloadOutcome {
     Applied {
         user: UserOverlay,
@@ -244,17 +248,24 @@ pub enum ReloadOutcome {
     /// Candidate rejected; the core runs last_good again.
     RolledBack(String),
     /// Neither candidate nor last_good could be hot-applied; restart the core.
-    NeedsRestart(String),
+    NeedsRestart {
+        reason: String,
+        previous_yaml: String,
+    },
 }
 
-#[derive(Debug)]
 pub enum OverlayOutcome {
-    Applied,
+    Applied {
+        previous_yaml: String,
+    },
     /// Composition, validation or rollback preparation failed; the core was not touched.
     Rejected(AppError),
     /// The new overlay failed to apply; the core runs the previous one again.
     RolledBack(String),
-    NeedsRestart(String),
+    NeedsRestart {
+        reason: String,
+        previous_yaml: String,
+    },
 }
 
 /// Hot reload only the YAML that passed the check, falling back to the saved run YAML.
@@ -277,18 +288,25 @@ pub async fn reapply(req: ReloadRequest, checked: Option<Composed>) -> OverlayOu
         Ok(previous) => previous,
         Err(e) => return OverlayOutcome::Rejected(e),
     };
-    let reason = match apply_composed(&req, composed).await {
-        Ok(()) => return OverlayOutcome::Applied,
+    let reason = match apply_composed(&req, &composed).await {
+        Ok(()) => {
+            return OverlayOutcome::Applied {
+                previous_yaml: previous.yaml,
+            };
+        }
         Err(e) => {
             tracing::warn!(error = %e, "overlay reload failed, rolling back");
             e.user_message()
         }
     };
-    match apply_composed(&req, previous).await {
+    match apply_composed(&req, &previous).await {
         Ok(()) => OverlayOutcome::RolledBack(reason),
         Err(e) => {
             tracing::error!(error = %e, "overlay rollback failed");
-            OverlayOutcome::NeedsRestart(reason)
+            OverlayOutcome::NeedsRestart {
+                reason,
+                previous_yaml: previous.yaml,
+            }
         }
     }
 }
@@ -313,15 +331,25 @@ pub async fn reload(req: ReloadRequest) -> ReloadOutcome {
     if req.scripts.iter().any(|entry| entry.enabled) {
         let user = req.user.clone();
         return match reapply(req, None).await {
-            OverlayOutcome::Applied => ReloadOutcome::Applied {
+            OverlayOutcome::Applied { .. } => ReloadOutcome::Applied {
                 user,
                 skipped_overlay: None,
             },
             OverlayOutcome::Rejected(error) => ReloadOutcome::Rejected(error),
             OverlayOutcome::RolledBack(reason) => ReloadOutcome::RolledBack(reason),
-            OverlayOutcome::NeedsRestart(reason) => ReloadOutcome::NeedsRestart(reason),
+            OverlayOutcome::NeedsRestart {
+                reason,
+                previous_yaml,
+            } => ReloadOutcome::NeedsRestart {
+                reason,
+                previous_yaml,
+            },
         };
     }
+    let previous = match snapshot_run_config(&req) {
+        Ok(previous) => previous,
+        Err(error) => return ReloadOutcome::Rejected(error),
+    };
     let applied = apply_revision(&req, &req.candidate, &req.user).await;
     let reason = match applied {
         Ok(()) => {
@@ -348,14 +376,14 @@ pub async fn reload(req: ReloadRequest) -> ReloadOutcome {
             Err(e) => tracing::warn!(error = %e, "hot reload without overlay failed"),
         }
     }
-    let Some(fallback) = req.fallback.as_ref().filter(|f| **f != req.candidate) else {
-        return ReloadOutcome::NeedsRestart(reason);
-    };
-    match apply_revision(&req, fallback, &req.user).await {
+    match apply_composed(&req, &previous).await {
         Ok(()) => ReloadOutcome::RolledBack(reason),
         Err(e) => {
             tracing::error!(error = %e, "rollback reload failed");
-            ReloadOutcome::NeedsRestart(reason)
+            ReloadOutcome::NeedsRestart {
+                reason,
+                previous_yaml: previous.yaml,
+            }
         }
     }
 }
@@ -391,16 +419,16 @@ async fn apply_revision(
     rev: &RevisionId,
     user: &UserOverlay,
 ) -> AppResult<()> {
-    apply_composed(req, compose_revision(req, rev, user)?).await
+    apply_composed(req, &compose_revision(req, rev, user)?).await
 }
 
 /// run/config.yaml → `PUT /configs` → `/proxies` readable → selection.
-async fn apply_composed(req: &ReloadRequest, composed: Composed) -> AppResult<()> {
+async fn apply_composed(req: &ReloadRequest, composed: &Composed) -> AppResult<()> {
     let run_config = req.layout.run_config();
     atomic::write(&run_config, composed.yaml.as_bytes())
         .map_err(|e| AppError::storage(STAGE, e))?;
     if let Some(service) = &req.service {
-        service.reload(composed.yaml).await?;
+        service.reload(composed.yaml.clone()).await?;
     } else {
         req.controller.reload(&run_config).await?;
     }
@@ -479,21 +507,22 @@ async fn wait_ready(
                 process::log_tail(log_file, 3),
             ));
         }
-        if controller.version().await.is_ok()
-            && port_accepts(mixed_port).await
-            && (matches!(process, Process::Direct(_)) || tun_ready(controller).await)
-        {
+        let core_ready = controller.version().await.is_ok() && port_accepts(mixed_port).await;
+        if core_ready && (matches!(process, Process::Direct(_)) || tun_ready(controller).await) {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
+            if core_ready && matches!(process, Process::Service(_)) {
+                return Err(AppError::new(
+                    AppErrorKind::TunDeviceNotReady,
+                    STAGE,
+                    "等待 15 秒后仍不可用",
+                ));
+            }
             return Err(AppError::new(
                 AppErrorKind::CoreNotReady,
                 STAGE,
-                if matches!(process, Process::Service(_)) {
-                    "TUN 内核、网卡或路由 15 秒内未就绪"
-                } else {
-                    "内核 15 秒内未就绪"
-                },
+                "内核 15 秒内未就绪",
             ));
         }
         tokio::time::sleep(READY_POLL).await;

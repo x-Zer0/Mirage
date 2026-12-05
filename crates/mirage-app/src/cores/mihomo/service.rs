@@ -238,6 +238,8 @@ async fn exchange(pipe: &mut NamedPipeClient, request: &Request) -> AppResult<Re
         let mapped = match kind {
             ErrorKind::PolicyRejected => AppErrorKind::PolicyRejected,
             ErrorKind::CheckFailed => AppErrorKind::ConfigCheckFailed,
+            ErrorKind::VersionMismatch => AppErrorKind::ServiceUnavailable,
+            _ if matches!(request, Request::StartCore { .. }) => AppErrorKind::ServiceUnavailable,
             _ => AppErrorKind::Internal,
         };
         return Err(AppError::new(

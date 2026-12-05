@@ -17,7 +17,7 @@ struct ConfigRules {
 impl AppCore {
     pub(super) fn view_final_rules(&mut self) {
         self.final_rules_request += 1;
-        if self.require_binary().is_none() {
+        if !self.require_script_index() || self.require_binary().is_none() {
             return;
         }
         let Some(check) = self.overlay_check(self.user_overlay()) else {

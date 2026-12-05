@@ -194,6 +194,8 @@ pub(super) enum Internal {
     DiagnosticsExported(Result<Option<diagnostics::Bundle>, AppError>),
     // --- Override-script completions ---
     ScriptsChecked(u64, super::script_status::ScriptCheck, Result<(), AppError>),
+    RefreshChecked(Box<super::script_refresh::RefreshChecked>),
+    RefreshApplied(Box<super::script_refresh::RefreshApplied>),
     ScriptDownloaded {
         /// Matched against pending additions or saved-script refreshes.
         id: crate::overrides::scripts::ScriptId,

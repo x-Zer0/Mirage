@@ -299,6 +299,9 @@ impl AppCore {
         profile: &crate::domain::model::Profile,
         user: UserOverlay,
     ) -> Option<OverlayCheck> {
+        if self.scripts_load_error.is_some() {
+            return None;
+        }
         Some(OverlayCheck {
             binary: self.binary.clone()?,
             layout: self.layout.clone(),

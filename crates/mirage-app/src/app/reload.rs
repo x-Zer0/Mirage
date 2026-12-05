@@ -63,7 +63,6 @@ impl AppCore {
             mixed_port: running.mixed_port,
             allow_lan: running.allow_lan,
             mode: self.settings.routing_mode,
-            fallback: profile.last_good_revision.clone(),
             candidate,
             tun: running.process.service().is_some(),
             user: self.user_overlay(),
@@ -151,7 +150,10 @@ impl AppCore {
                     "\"{name}\" 新版本应用失败, 已回退到上一个可用版本: {reason}"
                 )));
             }
-            ReloadOutcome::NeedsRestart(reason) => {
+            ReloadOutcome::NeedsRestart {
+                reason,
+                previous_yaml,
+            } => {
                 self.finish_update_log(
                     &profile_id,
                     "失败",
@@ -163,10 +165,10 @@ impl AppCore {
                 self.view.notice = Some(Notice::error(format!(
                     "\"{name}\" 新版本应用失败, 正在用上一个可用版本重启内核: {reason}"
                 )));
-                if let Some(previous) = self.running.take() {
-                    self.view.groups.clear();
-                    self.start_after(Some(previous));
-                }
+                self.restart_previous_yaml(previous_yaml);
+                self.save_profiles();
+                self.refresh_profiles_view();
+                return;
             }
         }
         if self.running.is_some() {

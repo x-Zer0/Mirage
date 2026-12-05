@@ -120,14 +120,6 @@ impl ScriptEntry {
         atomic::write(&version, source.as_bytes()).map_err(|e| AppError::storage(STAGE, e))
     }
 
-    pub fn store_download(&mut self, layout: &Layout, text: String) -> AppResult<()> {
-        let mut downloaded = self.clone();
-        downloaded.stage_download(text);
-        downloaded.persist_content(layout)?;
-        *self = downloaded;
-        Ok(())
-    }
-
     pub fn read_content(&self, layout: &Layout) -> AppResult<(Arc<str>, &str)> {
         let sha = self.content_sha256.as_deref().ok_or_else(|| {
             AppError::new(
@@ -166,14 +158,16 @@ impl ScriptEntry {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptsFile {
-    #[serde(default)]
     pub scripts: Vec<ScriptEntry>,
 }
 
 /// Load the script list; returns an empty list when the file is absent
 /// (old installs without the feature — zero migration required).
 pub fn load(layout: &Layout) -> AppResult<ScriptsFile> {
-    let mut file: ScriptsFile = meta::load(&layout.scripts_file(), STAGE)?;
+    let Some(mut file): Option<ScriptsFile> = meta::load_optional(&layout.scripts_file(), STAGE)?
+    else {
+        return Ok(ScriptsFile::default());
+    };
     let mut ids = HashSet::new();
     for entry in &mut file.scripts {
         let id = Uuid::parse_str(&entry.id).map_err(|e| AppError::storage(STAGE, e))?;

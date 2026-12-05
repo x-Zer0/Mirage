@@ -69,22 +69,26 @@ impl AppCore {
             view.notice = Some(error_notice(&e));
             Default::default()
         });
-        let (scripts, scripts_revision) = match crate::overrides::scripts::load(&layout) {
+        let loaded_scripts = crate::overrides::scripts::load(&layout);
+        let (scripts, scripts_revision, scripts_load_error) = match loaded_scripts {
             Ok(mut scripts) => {
                 match crate::overrides::scripts::migrate_urls(&layout, &mut scripts, &secrets) {
-                    Ok(()) => (scripts, 1),
+                    Ok(()) => (scripts, 1, None),
                     Err(e) => {
                         view.notice = Some(error_notice(&e.append(
                             "。脚本地址迁移未完成，已暂停写入脚本清单。请检查凭据存储和清单后重启 Mirage。",
                         )));
-                        (scripts, 0)
+                        (scripts, 0, None)
                     }
                 }
             }
             Err(e) => {
-                let e = e.append("。请修复脚本列表文件后重启 Mirage。");
+                let e = e.append(&format!(
+                    "。无法确定已启用的覆写脚本，已暂停连接和切换配置。请修复或从备份恢复 {} 后重启 Mirage。",
+                    layout.scripts_file().display()
+                ));
                 view.notice = Some(error_notice(&e));
-                (Default::default(), 0)
+                (Default::default(), 0, Some(e))
             }
         };
         Self {
@@ -125,9 +129,11 @@ impl AppCore {
             rules,
             scripts,
             scripts_draft: Default::default(),
+            scripts_load_error,
             scripts_revision,
             final_rules_request: 0,
-            scripts_fetching: HashSet::new(),
+            scripts_fetching: HashMap::new(),
+            script_refresh: Default::default(),
             script_checks: HashMap::new(),
             running_script_error: None,
             offline_check_request: 0,
@@ -176,6 +182,7 @@ impl AppCore {
                     self.prune_operation_logs();
                 },
             }
+            self.resume_script_refresh();
             self.sync_live_streams();
             self.publish();
         }
@@ -191,6 +198,7 @@ impl AppCore {
         self.flush_ui_geometry();
         self.reset_delay_tests();
         self.generation += 1;
+        self.cancel_stale_refresh();
         self.live.set_window_hidden_for_quit();
         self.settings.resume_connected = self.view.runtime.is_up()
             || matches!(

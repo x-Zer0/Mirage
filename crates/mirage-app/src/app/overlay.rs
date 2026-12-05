@@ -104,17 +104,20 @@ impl AppCore {
         let scripts_changed = attempted.scripts_key != previous_scripts_key;
         let label = changed_label(&attempted.user, &previous, scripts_changed);
         let (reason, restart) = match outcome {
-            OverlayOutcome::Applied => {
+            OverlayOutcome::Applied { .. } => {
                 self.finish_applied_overlay(&name, &label, &attempted);
                 return;
             }
             OverlayOutcome::Rejected(error) => {
                 self.record_running_script_error(&attempted, error.clone());
                 self.finish_script_check(&attempted, Some(&error));
-                (Self::overlay_rejection_reason(&error), false)
+                (Self::overlay_rejection_reason(&error), None)
             }
-            OverlayOutcome::RolledBack(reason) => (format!("热重载失败：{reason}"), false),
-            OverlayOutcome::NeedsRestart(reason) => (format!("热重载失败：{reason}"), true),
+            OverlayOutcome::RolledBack(reason) => (format!("热重载失败：{reason}"), None),
+            OverlayOutcome::NeedsRestart {
+                reason,
+                previous_yaml,
+            } => (format!("热重载失败：{reason}"), Some(previous_yaml)),
         };
         let restored = self.restore_failed_overlay(
             attempted.user,
@@ -198,9 +201,9 @@ impl AppCore {
         label: &str,
         reason: &str,
         restored: bool,
-        restart: bool,
+        previous_yaml: Option<String>,
     ) {
-        let tail = match (restored, restart) {
+        let tail = match (restored, previous_yaml.is_some()) {
             (true, false) => "已恢复原设置，仍运行上一次成功的配置",
             (true, true) => "已恢复原设置，正在重启内核",
             (false, false) => "仍运行上一次成功的配置，请检查后重新保存",
@@ -214,9 +217,8 @@ impl AppCore {
             &format!("{reason}；{tail}"),
         );
         self.view.notice = Some(Notice::error(format!("{reason}；{tail}")));
-        if restart && let Some(running) = self.running.take() {
-            self.view.groups.clear();
-            self.start_after(Some(running));
+        if let Some(yaml) = previous_yaml {
+            self.restart_previous_yaml(yaml);
             return;
         }
         self.finish_overlay_reload();

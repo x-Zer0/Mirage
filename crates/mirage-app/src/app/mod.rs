@@ -26,6 +26,7 @@ mod reload;
 mod runtime;
 mod script_actions;
 mod script_draft;
+mod script_refresh;
 mod script_status;
 mod session;
 pub mod settings;
@@ -112,12 +113,15 @@ struct AppCore {
     scripts: crate::overrides::scripts::ScriptsFile,
     /// Uncommitted list edits and downloaded additions; never used by the runtime.
     scripts_draft: script_draft::ScriptDraft,
-    /// Zero until the script index has been loaded successfully.
+    /// Unknown script order blocks composition; URL migration failures keep a known order.
+    scripts_load_error: Option<AppError>,
+    /// Zero while the script index cannot be written.
     scripts_revision: i32,
     /// Only the latest preview for the current inputs may open the dialog.
     final_rules_request: u64,
     /// Script ids with a download/refresh in flight.
-    scripts_fetching: HashSet<crate::overrides::scripts::ScriptId>,
+    scripts_fetching: HashMap<crate::overrides::scripts::ScriptId, script_refresh::RefreshOrigin>,
+    script_refresh: script_refresh::RefreshQueue,
     /// Last checked combination and its outcome for each profile in this session.
     script_checks: HashMap<ProfileId, script_status::ScriptCheckResult>,
     running_script_error: Option<(script_status::ScriptCheck, AppError)>,

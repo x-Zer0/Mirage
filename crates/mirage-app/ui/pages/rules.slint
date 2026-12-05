@@ -408,7 +408,7 @@ component ScriptsTab inherits VerticalLayout {
         wrap: word-wrap;
         vertical-stretch: 0;
     }
-    if root.revision > 0: Text {
+    if root.revision > 0 || root.rows.length > 0: Text {
         text: root.status;
         color: Theme.text;
         wrap: word-wrap;
@@ -417,7 +417,7 @@ component ScriptsTab inherits VerticalLayout {
         overflow: elide;
     }
     if root.rows.length == 0: Text {
-        text: root.revision == 0 ? "脚本列表尚未加载"
+        text: root.revision == 0 ? (root.status == "" ? "脚本列表尚未加载" : root.status)
             : root.dirty ? "草稿已清空，点击“保存并应用”后移除全部脚本，也可撤销更改。"
             : "暂无覆写脚本。点击右上角“添加脚本”输入名称和脚本地址。";
         color: Theme.text-muted;

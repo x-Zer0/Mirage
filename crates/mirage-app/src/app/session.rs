@@ -18,6 +18,9 @@ impl AppCore {
         ) {
             return;
         }
+        if !self.require_script_index() {
+            return;
+        }
         // §11.8: warn about the original client before starting. This never
         // blocks the connect: the user may be running it deliberately, and the
         // check exists to explain a failure, not to prevent an attempt.
@@ -169,9 +172,15 @@ impl AppCore {
                 } else {
                     e
                 };
-                if self.view.tun_wanted && self.view.runtime != RuntimeStatus::Restarting {
+                self.update_tun_state(false);
+                if self.view.tun_wanted
+                    && self.view.runtime != RuntimeStatus::Restarting
+                    && matches!(
+                        e.kind,
+                        AppErrorKind::ServiceUnavailable | AppErrorKind::TunDeviceNotReady
+                    )
+                {
                     self.view.tun_wanted = false;
-                    self.update_tun_state(false);
                     self.start_after(None);
                     self.view.notice = Some(error_notice(&e.append("；正在恢复普通代理模式")));
                     return;

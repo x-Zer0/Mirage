@@ -35,6 +35,7 @@ pub enum AppErrorKind {
     PortInUse,
     CoreExited,
     ServiceUnavailable,
+    TunDeviceNotReady,
     CoreNotReady,
     SysProxyConflict,
     /// Override-script execution failed (download, JS run, output check).
@@ -68,6 +69,7 @@ impl AppErrorKind {
             Self::PortInUse => "端口被占用",
             Self::CoreExited => "内核已退出",
             Self::ServiceUnavailable => "TUN 辅助服务不可用",
+            Self::TunDeviceNotReady => "TUN 网卡或路由未就绪",
             Self::CoreNotReady => "内核未就绪",
             Self::SysProxyConflict => "系统代理设置失败",
             Self::ScriptFailed => "覆写脚本执行失败",
