@@ -1,7 +1,7 @@
 //! Snapshot published to the UI (DESIGN.md §6.5 `Event::State`).
 
 use crate::cores::mihomo::controller::ProxyGroupView;
-use crate::domain::model::{AccountStatus, ProviderAccount, RoutingMode};
+use crate::domain::model::{AccountStatus, EgressPolicy, ProviderAccount, RoutingMode};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -224,6 +224,7 @@ pub struct SettingsView {
     pub mixed_port: u16,
     pub bypass: String,
     pub default_user_agent: String,
+    pub provider_egress: EgressPolicy,
     pub allow_lan: bool,
     pub auto_connect: bool,
     pub close_to_tray: bool,
@@ -272,6 +273,7 @@ pub struct ScriptRowState {
     pub name: String,
     /// Host part of the URL; never the full URL.
     pub url_host: String,
+    pub interval_hours: u32,
     pub enabled: bool,
     /// "已应用" / "已停用" / "正在刷新…" / "失败：<reason>" etc.
     pub status: String,

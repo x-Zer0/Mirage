@@ -8,9 +8,10 @@
 use super::state::{Notice, RuntimeStatus, ScriptRowState};
 use super::{AppCore, Internal, error_notice, info_notice};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
-use crate::domain::model::{DEFAULT_SUBSCRIPTION_UA, EgressPolicy, now};
+use crate::domain::model::{DEFAULT_SUBSCRIPTION_UA, now};
 use crate::domain::redact::SecretString;
 use crate::overrides::scripts::{self, ScriptEntry, ScriptId, ScriptsFile};
+use crate::providers::Egress;
 use crate::subscriptions::fetch::{Descriptor, download};
 use reqwest::Url;
 
@@ -140,14 +141,13 @@ impl AppCore {
             .insert(id.clone(), self.refresh_origin());
         self.refresh_scripts_view();
 
-        let egress = self.settings.provider_egress;
-        let core_port = self.running.as_ref().map(|r| r.mixed_port);
+        let egress = self.provider_egress();
         let permits = self.fetch_permits.clone();
 
         self.spawn(async move {
             let _permit = permits.acquire_owned().await;
             let result = match url {
-                Ok(url) => download_script(url, &entry.name, egress, core_port)
+                Ok(url) => download_script(url, &entry.name, egress)
                     .await
                     .map(|content| (entry, content)),
                 Err(e) => Err(e),
@@ -323,6 +323,7 @@ impl AppCore {
                     priority: (i + 1) as i32,
                     name: s.name.clone(),
                     url_host: s.host.clone(),
+                    interval_hours: s.interval_hours,
                     enabled: s.enabled,
                     status,
                     status_level,
@@ -403,14 +404,13 @@ impl AppCore {
         let entry = ScriptEntry::new(name.clone(), &url, interval_hours);
         let id = entry.id.clone();
         self.scripts_draft.reserve(&self.scripts, entry);
-        let egress = self.settings.provider_egress;
-        let core_port = self.running.as_ref().map(|r| r.mixed_port);
+        let egress = self.provider_egress();
         let permits = self.fetch_permits.clone();
 
         self.refresh_scripts_view();
         self.spawn(async move {
             let _permit = permits.acquire_owned().await;
-            let result = download_script(url, &name, egress, core_port).await;
+            let result = download_script(url, &name, egress).await;
             Internal::ScriptAdded(id, result)
         });
     }
@@ -420,14 +420,15 @@ impl AppCore {
 // Script download (re-uses subscription fetch infrastructure)
 // ---------------------------------------------------------------------------
 
-async fn download_script(
-    url: Url,
-    name: &str,
-    egress: EgressPolicy,
-    core_port: Option<u16>,
-) -> AppResult<String> {
+async fn download_script(url: Url, name: &str, egress: Egress) -> AppResult<String> {
     let desc = Descriptor::plain(url, DEFAULT_SUBSCRIPTION_UA.to_owned());
-    let downloaded = download(&desc, egress, core_port, scripts::MAX_SCRIPT_BYTES).await?;
+    let downloaded = download(
+        &desc,
+        egress.policy,
+        egress.core_port,
+        scripts::MAX_SCRIPT_BYTES,
+    )
+    .await?;
     // Basic syntax check: evaluate in a throwaway context to confirm `main`
     // is defined.  Detailed validation happens at compose time.
     let name = name.to_owned();

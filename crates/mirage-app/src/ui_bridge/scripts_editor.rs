@@ -57,6 +57,10 @@ pub fn sync(rows: &[ScriptRowState]) {
             enabled: s.enabled,
             name: s.name.as_str().into(),
             url_host: s.url_host.as_str().into(),
+            refresh_interval: match s.interval_hours {
+                0 => "手动刷新".into(),
+                hours => format!("每 {hours} 小时刷新").into(),
+            },
             status: s.status.as_str().into(),
             status_level: s.status_level,
             fetching: s.fetching,

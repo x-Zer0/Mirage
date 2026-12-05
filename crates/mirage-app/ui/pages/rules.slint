@@ -23,6 +23,7 @@ export struct ScriptRow {
     name: string,
     /// Host part of the URL — never the full URL (privacy).
     url-host: string,
+    refresh-interval: string,
     /// "已应用" / "已停用" / "正在刷新…" / "失败：<reason>"
     status: string,
     /// 0 neutral, 1 ok (applied), 2 error.
@@ -351,6 +352,7 @@ component HostsTab inherits VerticalLayout {
 // script list shared across all subscriptions.
 component ScriptsTab inherits VerticalLayout {
     in property <[ScriptRow]> rows;
+    in property <string> egress-text;
     in property <string> status;
     in property <string> candidate-error;
     in property <bool> saving;
@@ -403,6 +405,13 @@ component ScriptsTab inherits VerticalLayout {
         vertical-stretch: 0;
     }
     Text {
+        text: root.egress-text;
+        color: Theme.text-muted;
+        font-size: 12px;
+        wrap: word-wrap;
+        vertical-stretch: 0;
+    }
+    Text {
         text: (root.dirty ? "有未保存的更改。" : "") + "添加、启停、排序、删除均需点击“保存并应用”后生效。";
         color: root.dirty ? Theme.text : Theme.text-muted;
         font-size: 12px;
@@ -437,9 +446,10 @@ component ScriptsTab inherits VerticalLayout {
         vertical-stretch: 1;
         min-height: 120px;
         for row[i] in root.rows: Rectangle {
-            height: 48px;
-            HorizontalLayout {
+            height: 52px;
+            actions := HorizontalLayout {
                 x: 8px;
+                height: 32px;
                 width: parent.width - 16px;
                 spacing: 6px;
                 Text {
@@ -456,22 +466,14 @@ component ScriptsTab inherits VerticalLayout {
                     horizontal-stretch: 0;
                     toggled => { root.toggle-script(row.id, self.checked); }
                 }
-                VerticalLayout {
+                name := Text {
                     horizontal-stretch: 1;
                     min-width: 0px;
-                    alignment: center;
-                    Text {
-                        text: row.name;
-                        color: row.enabled ? Theme.text : Theme.text-muted;
-                        font-weight: 600;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: row.url-host;
-                        color: Theme.text-muted;
-                        font-size: 11px;
-                        overflow: elide;
-                    }
+                    text: row.name;
+                    color: row.enabled ? Theme.text : Theme.text-muted;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
                 Text {
                     text: row.status;
@@ -482,33 +484,38 @@ component ScriptsTab inherits VerticalLayout {
                     overflow: elide;
                 }
                 IconButton {
-                    y: 10px;
                     icon: @image-url("../../assets/icons/lucide/arrow-up.svg");
                     label: "上移";
                     enabled: root.revision > 0 && i > 0 && !root.saving;
                     clicked => { root.move-script(row.id, -1); }
                 }
                 IconButton {
-                    y: 10px;
                     icon: @image-url("../../assets/icons/lucide/arrow-down.svg");
                     label: "下移";
                     enabled: root.revision > 0 && i < root.rows.length - 1 && !root.saving;
                     clicked => { root.move-script(row.id, 1); }
                 }
                 IconButton {
-                    y: 10px;
                     icon: @image-url("../../assets/icons/lucide/refresh-cw.svg");
                     label: "刷新";
                     enabled: root.revision > 0 && row.saved && !row.fetching && !root.saving;
                     clicked => { root.refresh-script(row.id); }
                 }
                 IconButton {
-                    y: 10px;
                     icon: @image-url("../../assets/icons/lucide/trash-2.svg");
                     label: "删除";
                     enabled: root.revision > 0 && !root.saving;
                     clicked => { root.delete-script(row); }
                 }
+            }
+            Text {
+                x: actions.x + name.x;
+                y: actions.height;
+                width: parent.width - self.x - 8px;
+                text: "JavaScript · " + row.refresh-interval + (row.url-host == "" ? "" : " · " + row.url-host);
+                color: Theme.text-muted;
+                font-size: 11px;
+                overflow: elide;
             }
             Rectangle {
                 y: parent.height - 1px;
@@ -574,6 +581,7 @@ export component RulesPage inherits VerticalLayout {
     callback save-hosts(bool, string);
     // --- Override-script tab ---
     in property <[ScriptRow]> script-rows;
+    in property <string> script-egress-text;
     in property <bool> scripts-saving;
     in property <bool> scripts-dirty;
     in property <bool> scripts-downloading;
@@ -637,6 +645,7 @@ export component RulesPage inherits VerticalLayout {
     if root.tab == 2: ScriptsTab {
         vertical-stretch: 1;
         rows: root.script-rows;
+        egress-text: root.script-egress-text;
         saving: root.scripts-saving;
         dirty: root.scripts-dirty;
         downloading: root.scripts-downloading;

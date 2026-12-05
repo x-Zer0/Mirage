@@ -1,10 +1,12 @@
 //! Read-only preview of the final, composed top-level rules.
 use super::script_status::ScriptCheck;
 use super::{AppCore, Internal, Notice, error_notice, pipeline};
+use crate::cores::mihomo::compose::Composed;
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
-use crate::domain::model::RoutingMode;
+use crate::domain::model::{ConfigSummary, RoutingMode};
 use crate::overrides::rules;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 const MAX_PREVIEW_CHARS: usize = 100_000;
 
@@ -16,6 +18,13 @@ struct ConfigRules {
     mode: Option<String>,
     #[serde(default)]
     rules: Vec<String>,
+    #[serde(rename = "rule-providers")]
+    rule_providers: Option<BTreeMap<String, RuleProvider>>,
+}
+
+#[derive(Deserialize)]
+struct RuleProvider {
+    behavior: Option<String>,
 }
 
 impl AppCore {
@@ -41,11 +50,7 @@ impl AppCore {
         self.spawn(async move {
             let result = match pipeline::check_overlay(&check).await {
                 Ok(prepared) => Ok(crate::scripts::on_worker(move || {
-                    format(
-                        &prepared.composed.yaml,
-                        &check.profile.name,
-                        &check.revision,
-                    )
+                    format(&prepared.composed, &check.profile.name, &check.revision)
                 })
                 .await),
                 Err(error) => Err(error),
@@ -85,8 +90,8 @@ impl AppCore {
     }
 }
 
-fn format(yaml: &str, profile: &str, revision: &str) -> AppResult<String> {
-    let config: ConfigRules = serde_yaml_ng::from_str(yaml).map_err(|e| {
+fn format(composed: &Composed, profile: &str, revision: &str) -> AppResult<String> {
+    let config: ConfigRules = serde_yaml_ng::from_str(&composed.yaml).map_err(|e| {
         AppError::new(
             AppErrorKind::UnsupportedFormat,
             "rules.preview",
@@ -105,7 +110,8 @@ fn format(yaml: &str, profile: &str, revision: &str) -> AppResult<String> {
     if matches!(mode, Some(RoutingMode::Global | RoutingMode::Direct)) {
         text.push_str("当前模式不按业务规则选择出口，脚本生成的节点、策略组和 DNS 仍可能生效。\n");
     }
-    text.push_str(&format!("共 {} 条规则\n", config.rules.len()));
+    text.push_str(&format!("共 {} 条顶层规则\n", config.rules.len()));
+    text.push_str(&provider_summary(&composed.summary, &config));
     let mut matches = config.rules.iter().enumerate().filter_map(|(i, rule)| {
         let fields = rules::split(rule);
         is_match(&fields).then(|| (i + 1, target(&fields).to_owned()))
@@ -141,6 +147,27 @@ fn format(yaml: &str, profile: &str, revision: &str) -> AppResult<String> {
         preview.push_str("\n…（预览超过 100,000 字符，后续规则已省略）");
     }
     Ok(preview)
+}
+
+fn provider_summary(summary: &ConfigSummary, config: &ConfigRules) -> String {
+    let (mut domain, mut ipcidr, mut classical, mut other) = (0, 0, 0, 0);
+    for provider in config.rule_providers.iter().flat_map(BTreeMap::values) {
+        match provider.behavior.as_deref() {
+            Some("domain") => domain += 1,
+            Some("ipcidr") => ipcidr += 1,
+            Some("classical") => classical += 1,
+            _ => other += 1,
+        }
+    }
+    let mut text = format!(
+        "节点 provider：{} 个\n规则 provider：{} 个（domain {domain}、ipcidr {ipcidr}、classical {classical}",
+        summary.proxy_providers, summary.rule_providers,
+    );
+    if other != 0 {
+        text.push_str(&format!("、其他 {other}"));
+    }
+    text.push_str("）\n");
+    text
 }
 
 fn is_match(fields: &[&str]) -> bool {

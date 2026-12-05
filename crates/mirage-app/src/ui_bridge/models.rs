@@ -235,6 +235,7 @@ fn apply_settings(w: &MainWindow, s: &AppStateView) {
     w.set_settings_port(i32::from(st.mixed_port));
     w.set_settings_bypass(st.bypass.clone().into());
     w.set_settings_user_agent(st.default_user_agent.clone().into());
+    w.set_provider_egress(st.provider_egress.label().into());
     w.set_settings_allow_lan(st.allow_lan);
     w.set_settings_auto_connect(st.auto_connect);
     w.set_settings_close_to_tray(st.close_to_tray);

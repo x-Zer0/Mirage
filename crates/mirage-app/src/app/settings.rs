@@ -55,6 +55,7 @@ impl AppCore {
             mixed_port: s.mixed_port,
             bypass: s.bypass.clone(),
             default_user_agent: s.default_user_agent.clone(),
+            provider_egress: s.provider_egress,
             allow_lan: s.allow_lan,
             auto_connect: s.auto_connect,
             close_to_tray: s.close_to_tray,

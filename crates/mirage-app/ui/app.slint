@@ -80,6 +80,8 @@ export component MainWindow inherits Window {
     in property <bool> probing-hosts;
     in property <[string]> provider-hosts;
     in property <[string]> egress-options;
+    in property <string> provider-egress;
+    private property <string> script-egress-text: "脚本下载出站（全局，与账号接口共用）：" + root.provider-egress;
     in property <int> settings-theme-mode: -1;
     in property <int> settings-port;
     in property <string> settings-bypass;
@@ -432,6 +434,7 @@ export component MainWindow inherits Window {
                 rules-reset => { root.rules-reset(); }
                 save-rules(enabled, yaml-mode, text) => { root.save-rules(enabled, yaml-mode, text); }
                 script-rows: root.script-rows;
+                script-egress-text: root.script-egress-text;
                 scripts-saving: root.scripts-saving;
                 scripts-dirty: root.scripts-dirty;
                 scripts-downloading: root.scripts-downloading;
@@ -714,6 +717,12 @@ export component MainWindow inherits Window {
                 text <=> root.sd-url;
                 placeholder-text: "https://…/script.js（raw 直链）";
                 accessible-label: "脚本地址";
+            }
+            Text {
+                text: root.script-egress-text;
+                color: Theme.text-muted;
+                font-size: 12px;
+                wrap: word-wrap;
             }
             HorizontalLayout {
                 spacing: 8px;
