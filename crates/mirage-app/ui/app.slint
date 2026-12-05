@@ -165,6 +165,7 @@ export component MainWindow inherits Window {
     in property <bool> scripts-downloading;
     in property <bool> scripts-retry;
     in property <string> scripts-status;
+    in property <string> scripts-candidate-error;
     in property <int> scripts-revision;
     callback add-script();
     callback save-scripts();
@@ -436,6 +437,7 @@ export component MainWindow inherits Window {
                 scripts-downloading: root.scripts-downloading;
                 scripts-retry: root.scripts-retry;
                 scripts-status: root.scripts-status;
+                scripts-candidate-error: root.scripts-candidate-error;
                 scripts-revision: root.scripts-revision;
                 save-scripts => { root.save-scripts(); }
                 reset-scripts => { root.reset-scripts(); }

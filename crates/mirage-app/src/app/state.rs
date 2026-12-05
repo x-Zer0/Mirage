@@ -286,6 +286,7 @@ pub struct ScriptRowState {
 pub struct ScriptsView {
     pub rows: Vec<ScriptRowState>,
     pub status: String,
+    pub candidate_error: String,
     /// Save+apply in flight.
     pub saving: bool,
     pub dirty: bool,

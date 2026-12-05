@@ -185,6 +185,7 @@ export component SettingsPage inherits VerticalLayout {
                     for name[i] in ["浅色", "暗色", "跟随系统"]: Button {
                         text: name;
                         checked: root.theme-mode == i;
+                        accessible-checkable: true;
                         accessible-label: "主题：" + name;
                         clicked => { root.change-theme(i); }
                     }

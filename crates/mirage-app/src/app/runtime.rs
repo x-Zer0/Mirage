@@ -15,7 +15,7 @@ use crate::platform::windows::{process as win_process, tun as win_tun};
 use crate::storage::journal::{self, CoreJournal};
 use crate::storage::layout::Layout;
 use crate::storage::{atomic, meta};
-use crate::subscriptions::{detect, revisions};
+use crate::subscriptions::revisions;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -273,7 +273,7 @@ pub async fn reapply(req: ReloadRequest, checked: Option<Composed>) -> OverlayOu
     let composed = match checked {
         Some(composed) => composed,
         None => {
-            let composed = match compose_revision(&req, &req.candidate, &req.user) {
+            let composed = match compose_revision(&req, &req.candidate, &req.user).await {
                 Ok(composed) => composed,
                 Err(e) => return OverlayOutcome::Rejected(e),
             };
@@ -388,30 +388,26 @@ pub async fn reload(req: ReloadRequest) -> ReloadOutcome {
     }
 }
 
-fn compose_revision(
+async fn compose_revision(
     req: &ReloadRequest,
     rev: &RevisionId,
     user: &UserOverlay,
 ) -> AppResult<Composed> {
     let raw = revisions::read_raw(&req.layout, &req.profile, rev)?;
-    let scripted = pipeline::build_scripted(&req.layout, &req.scripts, &raw)?;
-    let detected = detect::detect(&raw)?;
     let overlay = ManagedOverlay {
         mixed_port: req.mixed_port,
         allow_lan: req.allow_lan,
         controller: req.controller_addr,
-        secret: &req.secret,
+        secret: req.secret.clone(),
         log_level: CORE_LOG_LEVEL,
-        profile_id: &req.profile.id,
+        profile_id: req.profile.id.clone(),
         mode: req.mode,
         tun: req.tun,
-        user,
+        user: user.clone(),
     };
-    if scripted.has_scripts() {
-        compose::compose_with_scripts(&detected.text, &scripted, &overlay)
-    } else {
-        compose::compose(&detected.text, &overlay)
-    }
+    pipeline::compose_config(&req.layout, &req.scripts, raw, overlay)
+        .await
+        .map(|(_, composed, _)| composed)
 }
 
 async fn apply_revision(
@@ -419,7 +415,7 @@ async fn apply_revision(
     rev: &RevisionId,
     user: &UserOverlay,
 ) -> AppResult<()> {
-    apply_composed(req, &compose_revision(req, rev, user)?).await
+    apply_composed(req, &compose_revision(req, rev, user).await?).await
 }
 
 /// run/config.yaml → `PUT /configs` → `/proxies` readable → selection.

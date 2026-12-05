@@ -75,7 +75,7 @@ pub enum Command {
     CopyProfileUrl(String),
     UpdateGeodata,
     // --- Override-script commands (routing-override-subscriptions.md) ---
-    /// Download and validate a new script, then insert it into the draft.
+    /// Reserve a draft row and download its script.
     AddScript {
         name: String,
         url: SecretString,
@@ -193,18 +193,24 @@ pub(super) enum Internal {
     /// Diagnostics bundle written (or the user cancelled the save dialog).
     DiagnosticsExported(Result<Option<diagnostics::Bundle>, AppError>),
     // --- Override-script completions ---
-    ScriptsChecked(u64, super::script_status::ScriptCheck, Result<(), AppError>),
+    ScriptsChecked(
+        u64,
+        super::script_status::ScriptCheck,
+        Option<RevisionId>,
+        Result<(), AppError>,
+    ),
     RefreshChecked(Box<super::script_refresh::RefreshChecked>),
     RefreshApplied(Box<super::script_refresh::RefreshApplied>),
+    ScriptAdded(
+        crate::overrides::scripts::ScriptId,
+        Result<String, AppError>,
+    ),
     ScriptDownloaded {
-        /// Matched against pending additions or saved-script refreshes.
         id: crate::overrides::scripts::ScriptId,
-        name: String,
         result: Result<(crate::overrides::scripts::ScriptEntry, String), AppError>,
     },
     FinalRulesReady(
-        u64,
         super::script_status::ScriptCheck,
-        Result<String, AppError>,
+        super::final_rules::PreviewResult,
     ),
 }

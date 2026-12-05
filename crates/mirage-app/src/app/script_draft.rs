@@ -1,13 +1,12 @@
 //! Unsaved script-list edits, separate from the saved runtime configuration.
 
 use crate::overrides::scripts::{ScriptEntry, ScriptUiEntry, ScriptsFile};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct ScriptDraft {
     entries: Option<Vec<ScriptUiEntry>>,
-    additions: HashMap<String, ScriptEntry>,
-    pub downloads: HashSet<String>,
+    pub(super) additions: HashMap<String, ScriptEntry>,
 }
 
 impl ScriptDraft {
@@ -41,18 +40,19 @@ impl ScriptDraft {
         })
     }
 
-    pub(super) fn add(&mut self, saved: &ScriptsFile, entry: ScriptEntry) {
-        let id = entry.id.clone();
-        let entries = self.edit(saved);
-        entries.retain(|row| row.id != id);
-        entries.insert(
+    pub(super) fn downloading(&self) -> bool {
+        self.additions.values().any(|s| s.content_sha256.is_none())
+    }
+
+    pub(super) fn reserve(&mut self, saved: &ScriptsFile, entry: ScriptEntry) {
+        self.edit(saved).insert(
             0,
             ScriptUiEntry {
-                id: id.clone(),
+                id: entry.id.clone(),
                 enabled: entry.enabled,
             },
         );
-        self.additions.insert(id, entry);
+        self.additions.insert(entry.id.clone(), entry);
     }
 
     pub(super) fn toggle(&mut self, saved: &ScriptsFile, id: &str, enabled: bool) {

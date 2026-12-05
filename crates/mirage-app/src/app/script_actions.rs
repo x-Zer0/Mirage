@@ -5,7 +5,7 @@
 //! "刷新": re-download one script's body, keeping position and enabled state.
 //! Additions, switches, ordering and deletions stay in the draft until saved.
 
-use super::state::{Notice, RuntimeStatus};
+use super::state::{Notice, RuntimeStatus, ScriptRowState};
 use super::{AppCore, Internal, error_notice, info_notice};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::domain::model::{DEFAULT_SUBSCRIPTION_UA, EgressPolicy, now};
@@ -15,7 +15,6 @@ use crate::subscriptions::fetch::{Descriptor, download};
 use reqwest::Url;
 
 const STAGE: &str = "scripts";
-const MAX_SCRIPT_CONTENT: usize = scripts::MAX_SCRIPT_BYTES;
 
 impl AppCore {
     pub(super) fn require_script_index(&mut self) -> bool {
@@ -44,15 +43,15 @@ impl AppCore {
 
     /// "保存并应用": commit the draft list and hot-reload if connected.
     pub(super) fn save_scripts(&mut self) {
-        if self.scripts_revision == 0 {
+        if self.scripts_revision == 0 || self.view.scripts.saving {
             return;
         }
-        if !self.scripts_draft.downloads.is_empty() {
+        if self.scripts_draft.downloading() {
             self.view.notice = Some(info_notice("请等待脚本下载完成后再保存"));
             return;
         }
         if !self.scripts_draft.dirty(&self.scripts) {
-            if self.view.scripts.retry {
+            if self.view.scripts.retry && !self.retry_rejected_revision() {
                 self.apply_saved_scripts("重新应用已保存的覆写脚本");
             }
             return;
@@ -147,29 +146,22 @@ impl AppCore {
 
         self.spawn(async move {
             let _permit = permits.acquire_owned().await;
-            let name = entry.name.clone();
             let result = match url {
-                Ok(url) => download_script(url, &name, egress, core_port)
+                Ok(url) => download_script(url, &entry.name, egress, core_port)
                     .await
                     .map(|content| (entry, content)),
                 Err(e) => Err(e),
             };
-            Internal::ScriptDownloaded { id, name, result }
+            Internal::ScriptDownloaded { id, result }
         });
     }
 
     pub(super) fn on_script_downloaded(
         &mut self,
         id: ScriptId,
-        name: String,
         result: AppResult<(ScriptEntry, String)>,
     ) {
-        if self.scripts_draft.downloads.remove(&id) {
-            self.on_script_added(name, result);
-            return;
-        }
         if !self.scripts_fetching.contains_key(&id) {
-            // Ignore cancelled additions.
             return;
         }
         match result {
@@ -181,17 +173,23 @@ impl AppCore {
         }
     }
 
-    fn on_script_added(&mut self, name: String, result: AppResult<(ScriptEntry, String)>) {
-        match result {
-            Ok((mut entry, source)) => {
+    pub(super) fn on_script_added(&mut self, id: ScriptId, result: AppResult<String>) {
+        let Some(entry) = self.scripts_draft.additions.get_mut(&id) else {
+            return; // Deleted or reset while the download was in flight.
+        };
+        self.view.notice = Some(match result {
+            Ok(source) => {
                 entry.stage_download(source);
-                self.scripts_draft.add(&self.scripts, entry);
-                self.view.notice = Some(info_notice(format!(
-                    "脚本「{name}」已加入草稿，点击“保存并应用”后生效"
-                )));
+                info_notice(format!(
+                    "脚本「{}」已加入草稿，点击“保存并应用”后生效",
+                    entry.name
+                ))
             }
-            Err(error) => self.view.notice = Some(error_notice(&error)),
-        }
+            Err(error) => {
+                self.scripts_draft.delete(&self.scripts, &id);
+                error_notice(&error)
+            }
+        });
         self.refresh_scripts_view();
     }
 
@@ -229,7 +227,7 @@ impl AppCore {
             "正在校验并热重载"
         } else if self.running.is_some() {
             "当前配置已同步"
-        } else if self.check_saved_scripts_offline() {
+        } else if self.check_saved_scripts_offline(None) {
             "正在校验当前配置"
         } else {
             "待校验"
@@ -240,7 +238,6 @@ impl AppCore {
 
     /// Show the draft alongside the status of the saved runtime configuration.
     pub(super) fn refresh_scripts_view(&mut self) {
-        use super::state::ScriptRowState;
         if let Some(error) = &self.scripts_load_error {
             self.view.scripts = super::state::ScriptsView {
                 status: error.user_message(),
@@ -258,6 +255,11 @@ impl AppCore {
             || "尚未选择配置，待校验".to_owned(),
             |p| {
                 let mut text = format!("已保存配置：{} · {combination}", p.name);
+                if self.rejected_revisions.contains_key(&p.id)
+                    && let Some(running) = self.running.as_ref().filter(|r| r.profile_id == p.id)
+                {
+                    text.push_str(&format!(" · 运行版本 {}", running.revision));
+                }
                 if let Some(error) = error {
                     text.push_str(&format!(" · {}", error.user_message()));
                 }
@@ -268,14 +270,42 @@ impl AppCore {
             status.push_str("。脚本地址迁移未完成，清单只读。请检查凭据存储和清单后重启 Mirage。");
         }
         let dirty = self.scripts_draft.dirty(&self.scripts);
-        let retry = error.is_some()
+        let candidate_error = selected
+            .and_then(|p| self.rejected_revisions.get(&p.id))
+            .map(|(id, reason)| format!("候选版本 {id} 未应用：{reason}"))
+            .unwrap_or_default();
+        let retry = !candidate_error.is_empty()
+            || error.is_some()
             || current.as_ref().is_some_and(|checked| {
                 self.failed_overlay
                     .as_ref()
                     .is_some_and(|(user, key)| user == &checked.user && key == &checked.scripts_key)
             });
-        let rows: Vec<ScriptRowState> = self
-            .scripts_draft
+        self.view.scripts = super::state::ScriptsView {
+            rows: self.script_rows(combination, error, dirty),
+            status,
+            candidate_error,
+            revision: self.scripts_revision,
+            dirty,
+            saving: selected.is_some_and(|p| self.offline_candidate_check.as_ref() == Some(&p.id)),
+            downloading: self.scripts_draft.downloading(),
+            retry: retry
+                && selected.is_some_and(|p| !self.update_operations.contains_key(&p.id))
+                && !matches!(
+                    self.view.runtime,
+                    RuntimeStatus::Starting | RuntimeStatus::Restarting | RuntimeStatus::Reloading
+                ),
+        };
+        self.view_dirty = true;
+    }
+
+    fn script_rows(
+        &self,
+        combination: &str,
+        error: Option<&AppError>,
+        dirty: bool,
+    ) -> Vec<ScriptRowState> {
+        self.scripts_draft
             .rows(&self.scripts)
             .iter()
             .enumerate()
@@ -300,21 +330,7 @@ impl AppCore {
                     saved: self.scripts.scripts.iter().any(|saved| saved.id == s.id),
                 }
             })
-            .collect();
-        self.view.scripts = super::state::ScriptsView {
-            rows,
-            status,
-            revision: self.scripts_revision,
-            dirty,
-            downloading: !self.scripts_draft.downloads.is_empty(),
-            retry: retry
-                && !matches!(
-                    self.view.runtime,
-                    RuntimeStatus::Starting | RuntimeStatus::Restarting | RuntimeStatus::Reloading
-                ),
-            ..Default::default()
-        };
-        self.view_dirty = true;
+            .collect()
     }
 
     fn script_row_status(
@@ -326,7 +342,12 @@ impl AppCore {
     ) -> String {
         let saved = self.scripts.scripts.iter().find(|s| s.id == entry.id);
         if saved.is_none() {
-            "新增待保存".into()
+            if entry.content_sha256.is_none() {
+                "正在下载…"
+            } else {
+                "新增待保存"
+            }
+            .into()
         } else if saved.is_some_and(|s| s.enabled != entry.enabled) {
             if entry.enabled {
                 "启用待保存"
@@ -357,9 +378,7 @@ impl AppCore {
             self.view.notice = Some(Notice::error("脚本列表未能加载，请先恢复索引文件".into()));
             return;
         }
-        if self.scripts_draft.rows(&self.scripts).len() + self.scripts_draft.downloads.len()
-            >= scripts::MAX_SCRIPTS
-        {
+        if self.scripts_draft.rows(&self.scripts).len() >= scripts::MAX_SCRIPTS {
             self.view.notice = Some(Notice::error(format!(
                 "最多 {} 个覆写脚本",
                 scripts::MAX_SCRIPTS
@@ -383,7 +402,7 @@ impl AppCore {
         };
         let entry = ScriptEntry::new(name.clone(), &url, interval_hours);
         let id = entry.id.clone();
-        self.scripts_draft.downloads.insert(id.clone());
+        self.scripts_draft.reserve(&self.scripts, entry);
         let egress = self.settings.provider_egress;
         let core_port = self.running.as_ref().map(|r| r.mixed_port);
         let permits = self.fetch_permits.clone();
@@ -391,10 +410,8 @@ impl AppCore {
         self.refresh_scripts_view();
         self.spawn(async move {
             let _permit = permits.acquire_owned().await;
-            let result = download_script(url, &name, egress, core_port)
-                .await
-                .map(|content| (entry, content));
-            Internal::ScriptDownloaded { id, name, result }
+            let result = download_script(url, &name, egress, core_port).await;
+            Internal::ScriptAdded(id, result)
         });
     }
 }
@@ -410,25 +427,22 @@ async fn download_script(
     core_port: Option<u16>,
 ) -> AppResult<String> {
     let desc = Descriptor::plain(url, DEFAULT_SUBSCRIPTION_UA.to_owned());
-    let downloaded = download(&desc, egress, core_port).await?;
-    let content = String::from_utf8(downloaded.raw).map_err(|_| {
-        AppError::new(
-            AppErrorKind::UnsupportedFormat,
-            STAGE,
-            "脚本不是有效的 UTF-8",
-        )
-    })?;
-    if content.len() > MAX_SCRIPT_CONTENT {
-        return Err(AppError::new(
-            AppErrorKind::ResponseTooLarge,
-            STAGE,
-            format!("脚本超过 {} 字节上限", MAX_SCRIPT_CONTENT),
-        ));
-    }
+    let downloaded = download(&desc, egress, core_port, scripts::MAX_SCRIPT_BYTES).await?;
     // Basic syntax check: evaluate in a throwaway context to confirm `main`
     // is defined.  Detailed validation happens at compose time.
-    validate_script_source(&content, name)?;
-    Ok(content)
+    let name = name.to_owned();
+    crate::scripts::on_worker(move || {
+        let content = String::from_utf8(downloaded.raw).map_err(|_| {
+            AppError::new(
+                AppErrorKind::UnsupportedFormat,
+                STAGE,
+                "脚本不是有效的 UTF-8",
+            )
+        })?;
+        validate_script_source(&content, &name)?;
+        Ok(content)
+    })
+    .await
 }
 
 fn validate_script_source(source: &str, name: &str) -> AppResult<()> {
@@ -438,11 +452,13 @@ fn validate_script_source(source: &str, name: &str) -> AppResult<()> {
     let minimal = "proxies: []\nproxy-groups: []\nrules: []\n";
     match scripts::run_script(source, name, minimal) {
         Ok(_) => Ok(()),
-        // Syntax errors and a missing `main` are fatal; errors that depend on the
+        // Timeouts, syntax errors and a missing `main` are fatal; errors that depend on the
         // empty stub config (e.g. "no proxies found") are expected.
-        Err(e) if matches!(e.stage, "缺少 main 函数" | "脚本执行失败") => Err(
-            AppError::new(AppErrorKind::ScriptFailed, STAGE, e.user_message()),
-        ),
+        Err(e) if e.rejects_download() => Err(AppError::new(
+            AppErrorKind::ScriptFailed,
+            STAGE,
+            e.user_message(),
+        )),
         Err(_) => Ok(()),
     }
 }

@@ -34,10 +34,15 @@ pub fn load(layout: &Layout, profile: &Profile) -> AppResult<meta::RevisionsFile
     meta::load(&layout.revisions_file(&profile.id), STAGE)
 }
 
-/// Inserts or replaces `rev`, keeps the newest revisions plus active and
-/// last-good, and deletes raw files of pruned ones.
-pub fn upsert(layout: &Layout, profile: &Profile, rev: ConfigRevision) -> AppResult<()> {
+/// Keeps recent revisions and the inputs needed by the current update, runtime and retry.
+pub fn upsert(
+    layout: &Layout,
+    profile: &Profile,
+    rev: ConfigRevision,
+    retry: Option<&RevisionId>,
+) -> AppResult<()> {
     let mut file = load(layout, profile)?;
+    let inserted = rev.id.clone();
     file.revisions.retain(|r| r.id != rev.id);
     file.revisions.push(rev);
     file.revisions.sort_by(|a, b| {
@@ -46,10 +51,15 @@ pub fn upsert(layout: &Layout, profile: &Profile, rev: ConfigRevision) -> AppRes
             .then_with(|| b.id.cmp(&a.id))
     });
 
-    let pinned = [&profile.active_revision, &profile.last_good_revision];
+    let pinned = [
+        profile.active_revision.as_ref(),
+        profile.last_good_revision.as_ref(),
+        Some(&inserted),
+        retry,
+    ];
     let mut kept = Vec::new();
     for (i, r) in file.revisions.drain(..).enumerate() {
-        let is_pinned = pinned.iter().any(|p| p.as_deref() == Some(r.id.as_str()));
+        let is_pinned = pinned.contains(&Some(&r.id));
         if i < KEEP_REVISIONS || is_pinned {
             kept.push(r);
         } else {

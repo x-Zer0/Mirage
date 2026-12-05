@@ -91,6 +91,7 @@ impl AppCore {
         self.generation += 1;
         self.view.runtime = RuntimeStatus::Starting;
         self.offline_check_request += 1;
+        self.offline_candidate_check = None;
         self.running_script_error = None;
         self.refresh_scripts_view();
         self.view_dirty = true;

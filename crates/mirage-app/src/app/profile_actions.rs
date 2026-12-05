@@ -90,7 +90,9 @@ impl AppCore {
         };
         let stored =
             revisions::store_raw(&self.layout, &profile, &outcome.revision.id, &outcome.raw)
-                .and_then(|()| revisions::upsert(&self.layout, &profile, outcome.revision.clone()));
+                .and_then(|()| {
+                    revisions::upsert(&self.layout, &profile, outcome.revision.clone(), None)
+                });
         if let Err(e) = stored {
             self.record_operation(
                 "导入配置",
@@ -153,6 +155,7 @@ impl AppCore {
             return;
         }
         self.script_checks.remove(id);
+        self.rejected_revisions.remove(id);
         if starting_selected || self.running.as_ref().is_some_and(|r| r.profile_id == id) {
             self.disconnect();
         }

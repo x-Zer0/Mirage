@@ -2,9 +2,7 @@
 
 use crate::cores::mihomo::binary::CoreBinary;
 use crate::cores::mihomo::check::{self, CheckReport};
-use crate::cores::mihomo::compose::{
-    self, Composed, ManagedOverlay, OVERLAY_VERSION, ScriptedConfig, UserOverlay,
-};
+use crate::cores::mihomo::compose::{self, Composed, ManagedOverlay, OVERLAY_VERSION, UserOverlay};
 use crate::domain::error::AppResult;
 use crate::domain::model::{
     ConfigFormat, ConfigRevision, DownloadFormat, EgressPolicy, Profile, ProfileId, RevisionId,
@@ -29,22 +27,17 @@ pub async fn prepare(
     binary: &CoreBinary,
     layout: &Layout,
     check_id: &str,
-    raw: &[u8],
-    scripted: &ScriptedConfig,
-    overlay: &ManagedOverlay<'_>,
+    raw: Vec<u8>,
+    scripts: &[ScriptEntry],
+    overlay: ManagedOverlay,
 ) -> AppResult<Prepared> {
-    let detected = detect::detect(raw)?;
-    let composed = if scripted.has_scripts() {
-        compose::compose_with_scripts(&detected.text, scripted, overlay)?
-    } else {
-        compose::compose(&detected.text, overlay)?
-    };
+    let (format, composed, scripts_key) = compose_config(layout, scripts, raw, overlay).await?;
     let report = check::check(binary, layout, &check_id.to_owned(), &composed.yaml).await?;
     Ok(Prepared {
-        format: detected.format,
+        format,
         composed,
         report,
-        scripts_key: scripted.executed.clone(),
+        scripts_key,
     })
 }
 
@@ -68,27 +61,28 @@ pub struct OverlayCheck {
 /// overlay and return the exact configuration accepted by `mihomo -t`.
 pub async fn check_overlay(req: &OverlayCheck) -> AppResult<Prepared> {
     let raw = revisions::read_raw(&req.layout, &req.profile, &req.revision)?;
-    let scripted = build_scripted(&req.layout, &req.scripts, &raw)?;
-    let placeholder = (super::runtime::PLACEHOLDER_CONTROLLER, String::new());
-    let (controller, secret) = req.controller.as_ref().unwrap_or(&placeholder);
+    let (controller, secret) = req
+        .controller
+        .clone()
+        .unwrap_or((super::runtime::PLACEHOLDER_CONTROLLER, String::new()));
     let overlay = ManagedOverlay {
         mixed_port: req.mixed_port,
         allow_lan: req.allow_lan,
-        controller: *controller,
+        controller,
         secret,
         log_level: super::runtime::CORE_LOG_LEVEL,
-        profile_id: &req.profile.id,
+        profile_id: req.profile.id.clone(),
         mode: req.mode,
         tun: req.tun,
-        user: &req.user,
+        user: req.user.clone(),
     };
     prepare(
         &req.binary,
         &req.layout,
         &new_id(),
-        &raw,
-        &scripted,
-        &overlay,
+        raw,
+        &req.scripts,
+        overlay,
     )
     .await
 }
@@ -150,23 +144,15 @@ async fn check_candidate(
         mixed_port,
         allow_lan: false,
         controller: super::runtime::PLACEHOLDER_CONTROLLER,
-        secret: &secret,
+        secret,
         log_level: super::runtime::CORE_LOG_LEVEL,
-        profile_id,
+        profile_id: profile_id.clone(),
         mode: None,
         tun: false,
         // The revision is judged on its own; user overrides apply at run time.
-        user: &UserOverlay::default(),
+        user: UserOverlay::default(),
     };
-    let prepared = prepare(
-        binary,
-        layout,
-        rev_id,
-        raw,
-        &ScriptedConfig::passthrough(""),
-        &overlay,
-    )
-    .await?;
+    let prepared = prepare(binary, layout, rev_id, raw.to_vec(), &[], overlay).await?;
     let revision = ConfigRevision {
         id: rev_id.clone(),
         raw_sha256: revisions::sha256_hex(raw),
@@ -246,7 +232,11 @@ pub struct UpdateOutcome {
 /// Update of an existing profile (§16.4). The raw candidate is stored first
 /// as Unchecked; a failed check marks it Invalid. The active revision is never
 /// touched here — committing is the actor's job.
-pub async fn update_remote(req: RemoteFetch, profile: Profile) -> UpdateOutcome {
+pub async fn update_remote(
+    req: RemoteFetch,
+    profile: Profile,
+    retry: Option<RevisionId>,
+) -> UpdateOutcome {
     let downloaded = match download(&req).await {
         Ok(d) => d,
         Err(e) => {
@@ -258,7 +248,7 @@ pub async fn update_remote(req: RemoteFetch, profile: Profile) -> UpdateOutcome 
         }
     };
     let meta = Some(downloaded.meta.clone());
-    let result = store_and_check(&req, &profile, &downloaded.raw).await;
+    let result = store_and_check(&req, &profile, &downloaded.raw, retry.as_ref()).await;
     UpdateOutcome {
         profile_id: profile.id,
         meta,
@@ -270,6 +260,7 @@ async fn store_and_check(
     req: &RemoteFetch,
     profile: &Profile,
     raw: &[u8],
+    retry: Option<&RevisionId>,
 ) -> AppResult<UpdateResult> {
     let sha = revisions::sha256_hex(raw);
     let active = match &profile.active_revision {
@@ -296,7 +287,7 @@ async fn store_and_check(
         policy_notes: Vec::new(),
     };
     revisions::store_raw(&req.layout, profile, &rev_id, raw)?;
-    revisions::upsert(&req.layout, profile, revision.clone())?;
+    revisions::upsert(&req.layout, profile, revision.clone(), retry)?;
     match check_candidate(
         &req.binary,
         &req.layout,
@@ -309,7 +300,7 @@ async fn store_and_check(
     {
         Ok((mut checked, check_lines)) => {
             checked.download_format = req.desc.format;
-            revisions::upsert(&req.layout, profile, checked.clone())?;
+            revisions::upsert(&req.layout, profile, checked.clone(), retry)?;
             Ok(UpdateResult::Candidate {
                 revision: checked,
                 check_lines,
@@ -318,7 +309,7 @@ async fn store_and_check(
         Err(e) => {
             revision.validity = Validity::Invalid(e.user_message());
             revision.checked_with = Some(req.binary.short_version());
-            revisions::upsert(&req.layout, profile, revision)?;
+            revisions::upsert(&req.layout, profile, revision, retry)?;
             Err(e)
         }
     }
@@ -326,42 +317,50 @@ async fn store_and_check(
 
 /// Provider envelopes are decoded before generic detection and persistence.
 async fn download(req: &RemoteFetch) -> AppResult<fetch::Downloaded> {
-    let mut downloaded = fetch::download(&req.desc, req.egress, req.core_port).await?;
+    let mut downloaded = fetch::download(
+        &req.desc,
+        req.egress,
+        req.core_port,
+        crate::net::SUBSCRIPTION.max_body,
+    )
+    .await?;
     downloaded.raw = crate::providers::decode_subscription(req.desc.format, downloaded.raw)?;
     Ok(downloaded)
 }
 
-/// Run the script chain over the raw subscription bytes and produce the
-/// `ScriptedConfig` for `prepare` / `compose_with_scripts`.  Content detection
-/// runs first so a non-YAML body fails before any JS executes.  Synchronous:
-/// scripts execute on the caller's task (bounded by the engine's time limit).
-pub fn build_scripted(
+/// Apply the enabled chain before the managed overlay, retaining its exact execution key.
+pub async fn compose_config(
     layout: &Layout,
     scripts: &[ScriptEntry],
-    raw: &[u8],
-) -> AppResult<ScriptedConfig> {
-    if scripts.iter().all(|s| !s.enabled) {
-        return Ok(ScriptedConfig::passthrough(""));
-    }
-    let detected = detect::detect(raw)?;
-    let chain = crate::scripts::run_chain(&crate::scripts::ChainInput {
-        original_yaml: &detected.text,
-        scripts,
-        layout,
-    })
-    .map_err(|e| {
-        let error = crate::domain::error::AppError::new(
-            crate::domain::error::AppErrorKind::ScriptFailed,
-            "scripts.chain",
-            e.user_message(),
-        );
-        match e.script_id {
-            Some(id) => error.with_script(id),
-            None => error,
+    raw: Vec<u8>,
+    overlay: ManagedOverlay,
+) -> AppResult<(ConfigFormat, Composed, Vec<(String, String)>)> {
+    let layout = layout.clone();
+    let scripts = scripts.to_vec();
+    crate::scripts::on_worker(move || {
+        let detected = detect::detect(&raw)?;
+        if scripts.iter().all(|s| !s.enabled) {
+            let composed = compose::compose(&detected.text, &overlay)?;
+            return Ok((detected.format, composed, Vec::new()));
         }
-    })?;
-    Ok(ScriptedConfig {
-        yaml: chain.yaml,
-        executed: chain.executed,
+        let chain = crate::scripts::run_chain(&crate::scripts::ChainInput {
+            original_yaml: &detected.text,
+            scripts: &scripts,
+            layout: &layout,
+        })
+        .map_err(|e| {
+            let error = crate::domain::error::AppError::new(
+                crate::domain::error::AppErrorKind::ScriptFailed,
+                "scripts.chain",
+                e.user_message(),
+            );
+            match e.script_id {
+                Some(id) => error.with_script(id),
+                None => error,
+            }
+        })?;
+        let composed = compose::compose_with_scripts(&chain.yaml, &overlay)?;
+        Ok((detected.format, composed, chain.executed))
     })
+    .await
 }

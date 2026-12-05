@@ -3,9 +3,11 @@ use super::registry::{self, Root};
 use std::cell::Cell;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
 
 thread_local! {
     static TITLEBAR: Cell<Option<(isize, bool)>> = const { Cell::new(None) };
@@ -23,6 +25,23 @@ pub fn system_dark() -> bool {
         == Some(0)
 }
 
+fn use_system_caption_colors() -> bool {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: SPI_GETHIGHCONTRAST writes to the sized structure during this call.
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some(std::ptr::addr_of_mut!(contrast).cast()),
+            Default::default(),
+        )
+    };
+    result.is_err() || contrast.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
 /// Keeps the native caption controls while overriding the system accent color.
 /// Windows 10 supports light/dark captions; explicit colors require Windows 11.
 pub fn apply_titlebar(hwnd: HWND, dark: bool) {
@@ -30,7 +49,8 @@ pub fn apply_titlebar(hwnd: HWND, dark: bool) {
     if APPLYING.with(|applying| applying.replace(true)) {
         return;
     }
-    let enabled = u32::from(dark);
+    let system_colors = use_system_caption_colors();
+    let enabled = u32::from(dark && !system_colors);
     if !set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, enabled) {
         // Windows 10 1809–1903 used the earlier dark-caption attribute number.
         set_attribute(hwnd, DWMWINDOWATTRIBUTE(19), enabled);
@@ -46,7 +66,12 @@ pub fn apply_titlebar(hwnd: HWND, dark: bool) {
         (DWMWA_BORDER_COLOR, border),
     ] {
         // COLORREF stores bytes as 0x00BBGGRR. Older Windows ignore these.
-        set_attribute(hwnd, attribute, colorref(rgb));
+        let color = if system_colors {
+            DWMWA_COLOR_DEFAULT
+        } else {
+            colorref(rgb)
+        };
+        set_attribute(hwnd, attribute, color);
     }
     APPLYING.with(|applying| applying.set(false));
 }

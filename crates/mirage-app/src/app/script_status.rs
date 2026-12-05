@@ -41,23 +41,30 @@ impl AppCore {
         }
     }
 
-    pub(super) fn check_saved_scripts_offline(&mut self) -> bool {
+    pub(super) fn check_saved_scripts_offline(&mut self, candidate: Option<RevisionId>) -> bool {
         self.offline_check_request += 1;
-        let Some(check) = self.overlay_check(self.user_overlay()) else {
+        self.offline_candidate_check = None;
+        let Some(mut check) = self.overlay_check(self.user_overlay()) else {
             return false;
         };
         let checked = self.script_check(&check.profile.id);
-        self.script_checks.remove(&checked.profile_id);
+        if let Some(revision) = &candidate {
+            check.revision.clone_from(revision);
+            self.offline_candidate_check = Some(checked.profile_id.clone());
+        } else {
+            self.script_checks.remove(&checked.profile_id);
+        }
         let request = self.offline_check_request;
         self.spawn(async move {
             let result = pipeline::check_overlay(&check).await.map(|_| ());
-            Internal::ScriptsChecked(request, checked, result)
+            Internal::ScriptsChecked(request, checked, candidate, result)
         });
         true
     }
 
     pub(super) fn reload_script_check(&self, req: &ReloadRequest) -> ScriptCheck {
         let mut checked = self.script_check(&req.profile.id);
+        checked.revision = Some(req.candidate.clone());
         checked.mixed_port = req.mixed_port;
         checked.allow_lan = req.allow_lan;
         checked.tun = req.tun;
@@ -67,11 +74,17 @@ impl AppCore {
     pub(super) fn on_scripts_checked(
         &mut self,
         request: u64,
-        checked: ScriptCheck,
+        mut checked: ScriptCheck,
+        candidate: Option<RevisionId>,
         result: AppResult<()>,
     ) {
-        if request != self.offline_check_request
-            || self.profiles.selected_id() != Some(&checked.profile_id)
+        if request != self.offline_check_request {
+            return;
+        }
+        if self.offline_candidate_check.take().is_some() {
+            self.refresh_scripts_view();
+        }
+        if self.profiles.selected_id() != Some(&checked.profile_id)
             || self.running.is_some()
             || matches!(
                 self.view.runtime,
@@ -80,6 +93,26 @@ impl AppCore {
             || self.script_check(&checked.profile_id) != checked
         {
             return;
+        }
+        if let Some(revision) = candidate {
+            let Some((id, reason)) = self.rejected_revisions.get_mut(&checked.profile_id) else {
+                return;
+            };
+            if *id != revision || self.update_operations.contains_key(&checked.profile_id) {
+                return;
+            }
+            if let Err(error) = result {
+                *reason = error.user_message();
+                self.view.notice = Some(Notice::error(format!(
+                    "候选版本 {revision} 校验失败：{reason}"
+                )));
+                self.refresh_scripts_view();
+                return;
+            }
+            checked.revision = Some(revision.clone());
+            self.begin_update_log(&checked.profile_id, true);
+            self.commit_candidate(&checked.profile_id, revision, true);
+            self.refresh_profiles_view();
         }
         self.finish_script_check(&checked, result.as_ref().err());
         if let Err(error) = result {

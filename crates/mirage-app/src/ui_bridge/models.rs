@@ -281,6 +281,7 @@ fn apply_scripts(
     w.set_scripts_downloading(s.downloading);
     w.set_scripts_retry(s.retry);
     w.set_scripts_status(s.status.as_str().into());
+    w.set_scripts_candidate_error(s.candidate_error.as_str().into());
     w.set_scripts_revision(s.revision);
     if prev.is_none_or(|p| p.rows != s.rows) {
         super::scripts_editor::sync(&s.rows);

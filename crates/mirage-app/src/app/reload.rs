@@ -9,6 +9,35 @@ use crate::domain::model::{FetchRecord, ProfileId, RevisionId, Validity, now};
 use crate::subscriptions::revisions;
 
 impl AppCore {
+    pub(super) fn retry_rejected_revision(&mut self) -> bool {
+        let Some(profile_id) = self.profiles.selected_id().cloned() else {
+            return false;
+        };
+        let Some((revision, _)) = self.rejected_revisions.get(&profile_id) else {
+            return false;
+        };
+        let revision = revision.clone();
+        if self.update_operations.contains_key(&profile_id) {
+            return true;
+        }
+        let text = format!("正在重新校验候选版本 {revision}");
+        if self.view.runtime == RuntimeStatus::Running
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.profile_id == profile_id)
+        {
+            self.begin_update_log(&profile_id, true);
+            self.commit_candidate(&profile_id, revision, true);
+        } else if self.running.is_some() || !self.check_saved_scripts_offline(Some(revision)) {
+            self.view.notice = Some(info_notice("当前无法校验此配置"));
+            return true;
+        }
+        self.view.notice = Some(info_notice(text));
+        self.refresh_scripts_view();
+        true
+    }
+
     /// §8 step 7: a profile that is not running just switches its active
     /// revision; the running one goes through a hot reload first.
     pub(super) fn commit_candidate(
@@ -17,6 +46,13 @@ impl AppCore {
         rev: RevisionId,
         manual: bool,
     ) {
+        if self
+            .rejected_revisions
+            .get(profile_id)
+            .is_some_and(|(id, _)| id != &rev)
+        {
+            self.rejected_revisions.remove(profile_id);
+        }
         let starting = matches!(
             self.view.runtime,
             RuntimeStatus::Starting | RuntimeStatus::Restarting
@@ -135,36 +171,28 @@ impl AppCore {
                 );
             }
             ReloadOutcome::Rejected(error) => {
-                self.reject_reloaded_revision(&profile_id, &revision, &name, &checked, &error);
+                self.reject_reloaded_revision(&profile_id, &revision, &name, &error);
             }
             ReloadOutcome::RolledBack(reason) => {
-                self.finish_update_log(
+                self.record_revision_rollback(
                     &profile_id,
-                    "失败",
-                    &format!("新配置应用失败: {reason}; 已回退到原版本"),
+                    revision,
+                    &checked,
+                    reason,
+                    "已回退到原版本",
                 );
-                if checked.scripts_key.is_empty() {
-                    self.mark_invalid(&profile_id, &revision, &reason);
-                }
-                self.view.notice = Some(Notice::error(format!(
-                    "\"{name}\" 新版本应用失败, 已回退到上一个可用版本: {reason}"
-                )));
             }
             ReloadOutcome::NeedsRestart {
                 reason,
                 previous_yaml,
             } => {
-                self.finish_update_log(
+                self.record_revision_rollback(
                     &profile_id,
-                    "失败",
-                    &format!("新配置应用失败: {reason}; 正在使用原版本重启"),
+                    revision,
+                    &checked,
+                    reason,
+                    "正在使用原版本重启",
                 );
-                if checked.scripts_key.is_empty() {
-                    self.mark_invalid(&profile_id, &revision, &reason);
-                }
-                self.view.notice = Some(Notice::error(format!(
-                    "\"{name}\" 新版本应用失败, 正在用上一个可用版本重启内核: {reason}"
-                )));
                 self.restart_previous_yaml(previous_yaml);
                 self.save_profiles();
                 self.refresh_profiles_view();
@@ -186,7 +214,7 @@ impl AppCore {
         revision: &RevisionId,
         name: &str,
         user: UserOverlay,
-        mut checked: ScriptCheck,
+        checked: ScriptCheck,
         without_overlay: Option<String>,
     ) {
         if let Some(running) = self.running.as_mut() {
@@ -202,7 +230,6 @@ impl AppCore {
         }
         let saved = self.mark_good(profile_id, revision);
         self.running_script_error = None;
-        checked.revision = Some(revision.clone());
         let Some(reason) = without_overlay else {
             self.finish_script_check(&checked, None);
             tracing::info!(profile = %profile_id, "hot reload applied");
@@ -226,25 +253,41 @@ impl AppCore {
 
     fn reject_reloaded_revision(
         &mut self,
-        profile_id: &str,
-        revision: &str,
+        profile_id: &ProfileId,
+        revision: &RevisionId,
         name: &str,
-        checked: &ScriptCheck,
         error: &AppError,
     ) {
-        self.record_running_script_error(
-            checked,
-            error
-                .clone()
-                .append(&format!("（候选版本 {revision} 未应用）")),
-        );
         let reason = error.user_message();
+        self.rejected_revisions
+            .insert(profile_id.clone(), (revision.clone(), reason.clone()));
         let text = format!("候选版本 {revision} 未应用，仍运行上一次成功的配置：{reason}");
         self.finish_update_log(profile_id, "失败", &text);
         self.view.notice = Some(
             Notice::error(format!("\"{name}\" {text}"))
                 .with_stage(super::state::stage_label(error.stage)),
         );
+    }
+
+    fn record_revision_rollback(
+        &mut self,
+        profile_id: &ProfileId,
+        revision: RevisionId,
+        checked: &ScriptCheck,
+        reason: String,
+        recovery: &str,
+    ) {
+        let summary = format!("候选版本 {revision} 应用失败，{recovery}：{reason}");
+        self.finish_update_log(profile_id, "失败", &summary);
+        let name = self.profile_log_name(profile_id);
+        self.view.notice = Some(Notice::error(format!("「{name}」{summary}")));
+        if checked.scripts_key.is_empty() {
+            self.rejected_revisions.remove(profile_id);
+            self.mark_invalid(profile_id, &revision, &reason);
+        } else {
+            self.rejected_revisions
+                .insert(profile_id.clone(), (revision, reason));
+        }
     }
 
     pub(super) fn commit_queued_revision(&mut self) {
@@ -263,6 +306,7 @@ impl AppCore {
 
     /// Applied (or not running): becomes active and last_good (§8 step 8).
     fn mark_good(&mut self, profile_id: &ProfileId, rev: &RevisionId) -> bool {
+        self.rejected_revisions.remove(profile_id);
         let Some(profile) = self.profiles.get_mut(profile_id) else {
             return false;
         };
@@ -273,7 +317,7 @@ impl AppCore {
         let saved = self.save_profiles();
         // Re-prune now that the pinned revisions changed.
         if let Ok(Some(r)) = revisions::find(&self.layout, &profile, rev)
-            && let Err(e) = revisions::upsert(&self.layout, &profile, r)
+            && let Err(e) = revisions::upsert(&self.layout, &profile, r, None)
         {
             tracing::warn!(error = %e, "revision prune failed");
         }
@@ -328,7 +372,7 @@ impl AppCore {
         match revisions::find(&self.layout, &profile, rev) {
             Ok(Some(mut r)) => {
                 r.validity = Validity::Invalid(reason.to_owned());
-                if let Err(e) = revisions::upsert(&self.layout, &profile, r) {
+                if let Err(e) = revisions::upsert(&self.layout, &profile, r, None) {
                     tracing::warn!(error = %e, "revision not marked invalid");
                 }
             }

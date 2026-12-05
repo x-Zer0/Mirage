@@ -8,15 +8,19 @@ use serde::Deserialize;
 
 const MAX_PREVIEW_CHARS: usize = 100_000;
 
+// The outer result belongs to validation; rendering can fail independently.
+pub(super) type PreviewResult = AppResult<AppResult<String>>;
+
 #[derive(Deserialize)]
 struct ConfigRules {
     mode: Option<String>,
+    #[serde(default)]
     rules: Vec<String>,
 }
 
 impl AppCore {
     pub(super) fn view_final_rules(&mut self) {
-        self.final_rules_request += 1;
+        self.final_rules_requested = None;
         if !self.require_script_index() || self.require_binary().is_none() {
             return;
         }
@@ -24,37 +28,51 @@ impl AppCore {
             self.view.notice = Some(Notice::error("请选择具有可用版本的配置后再预览".into()));
             return;
         };
-        let request = self.final_rules_request;
         let checked = self.override_check_key(&check);
+        self.queue_final_rules(check, checked);
+    }
+
+    fn queue_final_rules(&mut self, check: pipeline::OverlayCheck, checked: ScriptCheck) {
+        self.final_rules_requested = Some(checked.clone());
+        if self.final_rules_running {
+            return;
+        }
+        self.final_rules_running = true;
         self.spawn(async move {
-            let result = pipeline::check_overlay(&check).await.and_then(|prepared| {
-                format(
-                    &prepared.composed.yaml,
-                    &check.profile.name,
-                    &check.revision,
-                )
-            });
-            Internal::FinalRulesReady(request, checked, result)
+            let result = match pipeline::check_overlay(&check).await {
+                Ok(prepared) => Ok(crate::scripts::on_worker(move || {
+                    format(
+                        &prepared.composed.yaml,
+                        &check.profile.name,
+                        &check.revision,
+                    )
+                })
+                .await),
+                Err(error) => Err(error),
+            };
+            Internal::FinalRulesReady(checked, result)
         });
     }
 
-    pub(super) fn on_final_rules_ready(
-        &mut self,
-        request: u64,
-        checked: ScriptCheck,
-        result: AppResult<String>,
-    ) {
-        if request != self.final_rules_request
-            || self
-                .overlay_check(self.user_overlay())
-                .is_none_or(|current| self.override_check_key(&current) != checked)
-        {
+    pub(super) fn on_final_rules_ready(&mut self, checked: ScriptCheck, result: PreviewResult) {
+        self.final_rules_running = false;
+        let Some(wanted) = self.final_rules_requested.take() else {
+            return;
+        };
+        let Some(current) = self.overlay_check(self.user_overlay()) else {
+            return;
+        };
+        if self.override_check_key(&current) != wanted {
+            return;
+        }
+        if checked != wanted {
+            self.queue_final_rules(current, wanted);
             return;
         }
         self.finish_script_check(&checked, result.as_ref().err());
-        match result {
+        match result.flatten() {
             Ok(text) => {
-                self.view.final_rules.revision = request;
+                self.view.final_rules.revision += 1;
                 self.view.final_rules.text = text.into();
                 self.view_dirty = true;
             }
@@ -70,8 +88,8 @@ impl AppCore {
 fn format(yaml: &str, profile: &str, revision: &str) -> AppResult<String> {
     let config: ConfigRules = serde_yaml_ng::from_str(yaml).map_err(|e| {
         AppError::new(
-            AppErrorKind::ConfigCheckFailed,
-            "mihomo.compose",
+            AppErrorKind::UnsupportedFormat,
+            "rules.preview",
             format!("无法读取最终规则列表：{e}"),
         )
     })?;

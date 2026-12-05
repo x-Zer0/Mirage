@@ -10,15 +10,37 @@ mod value;
 
 pub use compose_chain::{ChainInput, run_chain};
 
+use crate::domain::error::{AppError, AppResult};
 use crate::domain::redact::redact_text;
 use rquickjs::{Context, Function, Runtime, Value as JsValue};
+use std::cell::Cell;
 use std::io::{self, Write};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const STACK_LIMIT: usize = 512 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const TIMEOUT_STAGE: &str = "执行超时";
+static WORKERS: Semaphore = Semaphore::const_new(2);
+
+/// The blocking job keeps its slot even if the caller stops awaiting it.
+pub async fn on_worker<T: Send + 'static>(
+    job: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    let permit = WORKERS
+        .acquire()
+        .await
+        .expect("script semaphore stays open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|e| AppError::internal("scripts.worker", e))?
+}
 
 /// Error from running one script; the message is already redacted.
 #[derive(Debug)]
@@ -30,6 +52,13 @@ pub struct ScriptError {
 }
 
 impl ScriptError {
+    pub fn rejects_download(&self) -> bool {
+        matches!(
+            self.stage,
+            "缺少 main 函数" | "脚本执行失败" | TIMEOUT_STAGE
+        )
+    }
+
     fn new(script: &str, stage: &'static str, message: impl AsRef<str>) -> Self {
         Self {
             script: script.to_owned(),
@@ -74,12 +103,18 @@ pub fn run_script(
     rt.set_max_stack_size(STACK_LIMIT);
     // Wall-clock interrupt: returns true (interrupt) past the deadline.
     let deadline = Instant::now() + TIME_LIMIT;
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+    let timed_out = Rc::new(Cell::new(false));
+    let interrupted = Rc::clone(&timed_out);
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        let expired = Instant::now() >= deadline;
+        interrupted.set(expired);
+        expired
+    })));
 
     let ctx = Context::full(&rt)
         .map_err(|e| ScriptError::new(script_name, "JS 上下文创建失败", e.to_string()))?;
 
-    ctx.with(|ctx| {
+    let result = ctx.with(|ctx| {
         let config_js = value::yaml_to_js(&ctx, &config)
             .map_err(|e| ScriptError::new(script_name, "配置转换失败", e.to_string()))?;
 
@@ -109,7 +144,15 @@ pub fn run_script(
             .map_err(|reason| ScriptError::new(script_name, "输出转换失败", reason))?;
         validate_output(&out, script_name)?;
         serialize_output(&out, script_name, deadline)
-    })
+    });
+    if timed_out.get() || Instant::now() >= deadline {
+        return Err(ScriptError::new(
+            script_name,
+            TIMEOUT_STAGE,
+            format!("超过 {} 秒时限", TIME_LIMIT.as_secs()),
+        ));
+    }
+    result
 }
 
 struct OutputWriter {

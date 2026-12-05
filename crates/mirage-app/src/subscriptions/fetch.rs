@@ -50,12 +50,13 @@ pub async fn download(
     desc: &Descriptor,
     policy: EgressPolicy,
     core_port: Option<u16>,
+    max_body: usize,
 ) -> AppResult<Downloaded> {
     net::check_url(&desc.url)?;
-    net::with_egress(policy, core_port, |route| once(desc, route)).await
+    net::with_egress(policy, core_port, |route| once(desc, route, max_body)).await
 }
 
-async fn once(desc: &Descriptor, route: EgressRoute) -> AppResult<Downloaded> {
+async fn once(desc: &Descriptor, route: EgressRoute, max_body: usize) -> AppResult<Downloaded> {
     let purpose = if desc.follow_redirects {
         &net::SUBSCRIPTION
     } else {
@@ -97,7 +98,7 @@ async fn once(desc: &Descriptor, route: EgressRoute) -> AppResult<Downloaded> {
         return Err(AppError::new(kind, STAGE, detail));
     }
     let meta = userinfo::parse(resp.headers());
-    let raw = net::read_bounded(resp, purpose.max_body).await?;
+    let raw = net::read_bounded(resp, max_body).await?;
     tracing::info!(
         host = desc.url.host_str().unwrap_or_default(),
         bytes = raw.len(),

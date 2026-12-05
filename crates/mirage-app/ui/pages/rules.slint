@@ -352,6 +352,7 @@ component HostsTab inherits VerticalLayout {
 component ScriptsTab inherits VerticalLayout {
     in property <[ScriptRow]> rows;
     in property <string> status;
+    in property <string> candidate-error;
     in property <bool> saving;
     in property <bool> dirty;
     in property <bool> downloading;
@@ -415,6 +416,12 @@ component ScriptsTab inherits VerticalLayout {
         vertical-stretch: 0;
         max-height: 48px;
         overflow: elide;
+    }
+    if root.candidate-error != "": Text {
+        text: root.candidate-error;
+        color: Theme.danger;
+        wrap: word-wrap;
+        vertical-stretch: 0;
     }
     if root.rows.length == 0: Text {
         text: root.revision == 0 ? (root.status == "" ? "脚本列表尚未加载" : root.status)
@@ -572,6 +579,7 @@ export component RulesPage inherits VerticalLayout {
     in property <bool> scripts-downloading;
     in property <bool> scripts-retry;
     in property <string> scripts-status;
+    in property <string> scripts-candidate-error;
     in property <int> scripts-revision;
     callback add-script();
     callback toggle-script(string, bool);
@@ -634,6 +642,7 @@ export component RulesPage inherits VerticalLayout {
         downloading: root.scripts-downloading;
         retry: root.scripts-retry;
         status: root.scripts-status;
+        candidate-error: root.scripts-candidate-error;
         revision: root.scripts-revision;
         add-script => { root.add-script(); }
         toggle-script(id, on) => { root.toggle-script(id, on); }

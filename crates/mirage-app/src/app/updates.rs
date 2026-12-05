@@ -159,7 +159,9 @@ impl AppCore {
         apply_meta(&mut profile, &outcome.meta);
         let stored =
             revisions::store_raw(&self.layout, &profile, &outcome.revision.id, &outcome.raw)
-                .and_then(|()| revisions::upsert(&self.layout, &profile, outcome.revision.clone()));
+                .and_then(|()| {
+                    revisions::upsert(&self.layout, &profile, outcome.revision.clone(), None)
+                });
         if let Err(e) = stored {
             self.record_operation("新增订阅", &name, "手动", "失败", &e.user_message());
             self.view.notice = Some(error_notice(&e));
@@ -261,6 +263,7 @@ impl AppCore {
         let permits = self.fetch_permits.clone();
         let tx = self.internal_tx.clone();
         let provider_egress = self.provider_egress();
+        let retry = self.rejected_revisions.get(id).map(|(rev, _)| rev.clone());
         let layout = self.layout.clone();
         self.spawn(async move {
             let _permit = permits.acquire_owned().await;
@@ -271,7 +274,7 @@ impl AppCore {
                 }
             };
             let outcome = match desc {
-                Ok(desc) => pipeline::update_remote(make_req(desc), profile).await,
+                Ok(desc) => pipeline::update_remote(make_req(desc), profile, retry).await,
                 Err(e) => UpdateOutcome {
                     profile_id: profile.id,
                     meta: None,
@@ -404,6 +407,7 @@ impl AppCore {
                 }
             }
             Ok(UpdateResult::Unchanged) => {
+                self.rejected_revisions.remove(&outcome.profile_id);
                 completed = Some(("成功", "已是最新，内容未变化".to_owned()));
                 profile.last_fetch = Some(FetchRecord {
                     at: now(),

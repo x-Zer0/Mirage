@@ -117,15 +117,19 @@ struct AppCore {
     scripts_load_error: Option<AppError>,
     /// Zero while the script index cannot be written.
     scripts_revision: i32,
-    /// Only the latest preview for the current inputs may open the dialog.
-    final_rules_request: u64,
+    /// While one preview is running, retain only the latest requested inputs.
+    final_rules_running: bool,
+    final_rules_requested: Option<script_status::ScriptCheck>,
     /// Script ids with a download/refresh in flight.
     scripts_fetching: HashMap<crate::overrides::scripts::ScriptId, script_refresh::RefreshOrigin>,
     script_refresh: script_refresh::RefreshQueue,
     /// Last checked combination and its outcome for each profile in this session.
     script_checks: HashMap<ProfileId, script_status::ScriptCheckResult>,
     running_script_error: Option<(script_status::ScriptCheck, AppError)>,
+    /// Latest subscription candidate that failed to apply for each profile.
+    rejected_revisions: HashMap<ProfileId, (RevisionId, String)>,
     offline_check_request: u64,
+    offline_candidate_check: Option<ProfileId>,
     /// Overlay and script key of the last failed reload; not retried until either changes.
     failed_overlay: Option<(
         crate::cores::mihomo::compose::UserOverlay,

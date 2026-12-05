@@ -184,7 +184,7 @@ pub async fn read_bounded(mut resp: reqwest::Response, max: usize) -> AppResult<
             return Err(AppError::new(
                 AppErrorKind::ResponseTooLarge,
                 STAGE,
-                format!("响应超过 {} MiB 上限", max / (1024 * 1024)),
+                format!("响应超过 {max} 字节上限"),
             ));
         }
         body.extend_from_slice(&chunk);
