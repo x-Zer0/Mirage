@@ -1,33 +1,33 @@
 export global Theme {
     in-out property <bool> dark: false;
 
-    out property <color> surface: dark ? #1E2025 : #FFFFFF;
+    out property <color> surface: dark ? #1C1C22 : #FFFFFF;
     // A one-channel difference preserves the restore redraw without a white flash.
-    out property <color> surface-alt: dark ? #1E2026 : #FFFFFE;
-    out property <color> sidebar: dark ? #191B20 : #F4F5F7;
-    out property <color> card: dark ? #25282F : #FAFBFC;
-    out property <color> raised: dark ? #2D3038 : #F4F5F7;
-    out property <color> border: dark ? #363A43 : #E3E6EA;
-    out property <color> input-border: dark ? #707887 : #8A909B;
-    out property <color> nav-hover: dark ? #2D3038 : #E8EAEE;
-    out property <color> nav-selected: dark ? #333047 : #E0E3FF;
+    out property <color> surface-alt: dark ? #1C1C23 : #FFFFFE;
+    out property <color> sidebar: dark ? #18181E : #F4F5F7;
+    out property <color> card: dark ? #23232B : #FAFBFC;
+    out property <color> raised: dark ? #2A2A33 : #F4F5F7;
+    out property <color> border: dark ? #34343F : #E3E6EA;
+    out property <color> input-border: dark ? #777888 : #8A909B;
+    out property <color> nav-hover: dark ? raised : #E8EAEE;
+    out property <color> nav-selected: dark ? #302D46 : #E0E3FF;
     // Text/focus and filled controls have separate contrast requirements.
-    out property <color> accent: dark ? #A89BE8 : #4F46E5;
-    out property <color> primary: dark ? #7263AD : #4F46E5;
-    out property <color> primary-hover: dark ? #7A6CB4 : #5950E9;
-    out property <color> primary-pressed: dark ? #66589F : #4338CA;
+    out property <color> accent: dark ? #ABA8EC : #4F46E5;
+    out property <color> primary: dark ? #6C62BE : #4F46E5;
+    out property <color> primary-hover: dark ? #7167C5 : #5950E9;
+    out property <color> primary-pressed: dark ? #6258AE : #4338CA;
     out property <color> on-primary: #FFFFFF;
-    out property <color> text: dark ? #D9DCE3 : #1F2328;
-    out property <color> text-muted: dark ? #A2A9B5 : #6B7280;
-    out property <color> text-disabled: dark ? #6F7785 : #9299A5;
-    out property <color> control-disabled: dark ? #292C33 : #ECEEF2;
+    out property <color> text: dark ? #E4E3EA : #1F2328;
+    out property <color> text-muted: dark ? #B1B2C0 : #6B7280;
+    out property <color> text-disabled: dark ? #777885 : #9299A5;
+    out property <color> control-disabled: dark ? #282831 : #ECEEF2;
     out property <color> ok: dark ? #83B89A : #218344;
     out property <color> warn: dark ? #D4AE72 : #996006;
     out property <color> danger: dark ? #D68B91 : #DC2626;
     out property <color> error-bg: dark ? #39292E : #FEF2F2;
-    out property <color> info-bg: dark ? #2C2D40 : #EEF2FF;
-    out property <color> toast-bg: dark ? #2D3038 : #1F2328;
-    out property <color> toast-text: dark ? #D9DCE3 : #FFFFFF;
+    out property <color> info-bg: dark ? #2B2940 : #EEF2FF;
+    out property <color> toast-bg: dark ? raised : #1F2328;
+    out property <color> toast-text: dark ? text : #FFFFFF;
     out property <color> up: dark ? #8AAED6 : #2563EB;
     out property <color> down: dark ? #83B89A : #218344;
 }

@@ -56,7 +56,7 @@ pub fn apply_titlebar(hwnd: HWND, dark: bool) {
         set_attribute(hwnd, DWMWINDOWATTRIBUTE(19), enabled);
     }
     let (caption, text, border) = if dark {
-        (0x191B20, 0xD9DCE3, 0x363A43)
+        (0x18181E, 0xE4E3EA, 0x34343F)
     } else {
         (0xF4F5F7, 0x1F2328, 0xE3E6EA)
     };
