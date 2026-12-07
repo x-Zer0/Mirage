@@ -1,4 +1,4 @@
-//! SCM start and the only UAC boundary: installing/updating/removing the helper.
+//! SCM registration, client ownership and the explicit UAC maintenance path.
 use super::{
     autostart,
     registry::{self, Root},
@@ -60,6 +60,12 @@ pub fn verify_process(pid: u32) -> io::Result<()> {
         // SAFETY: buffer is valid and service has SERVICE_QUERY_STATUS access.
         unsafe { QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, Some(buffer), &mut needed) }
             .map_err(io::Error::other)?;
+        if status.dwCurrentState == SERVICE_START_PENDING {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "辅助服务正在启动",
+            ));
+        }
         if status.dwCurrentState != SERVICE_RUNNING
             || status.dwServiceType != SERVICE_WIN32_OWN_PROCESS
             || pid == 0
@@ -78,7 +84,7 @@ fn with_service<T>(access: u32, f: impl FnOnce(SC_HANDLE) -> io::Result<T>) -> i
             .map_err(io::Error::other)?;
         let service = OpenServiceW(scm, PCWSTR(wide(NAME).as_ptr()), access);
         let _ = CloseServiceHandle(scm);
-        let service = service.map_err(io::Error::other)?;
+        let service = service.map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
         let result = f(service);
         let _ = CloseServiceHandle(service);
         result
@@ -154,21 +160,45 @@ fn matches_client() -> io::Result<bool> {
     )
 }
 
-/// Also catches replacement builds with the same application version number.
-pub fn ready() -> bool {
-    let check = || -> io::Result<bool> {
-        if !installed() || !matches_client()? {
-            return Ok(false);
-        }
-        let version = registry::read_string(Root::LocalMachine, REGISTRY_KEY, "Version")?;
-        if version.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
-            return Ok(false);
-        }
-        let installed = mirage_ipc::known_folder::service_dir()?.join(EXE_NAME);
-        let bundled = std::env::current_exe()?.with_file_name(EXE_NAME);
-        Ok(mirage_ipc::binary::hash_file(&installed)? == mirage_ipc::binary::hash_file(&bundled)?)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Preparation {
+    Ready,
+    Missing,
+    Legacy,
+    Update,
+}
+
+/// Only the registered owner may initiate an unattended update.
+pub fn preparation() -> io::Result<Preparation> {
+    match with_service(SERVICE_QUERY_STATUS, |_| Ok(())) {
+        Err(e) if e.raw_os_error() == Some(1060) => return Ok(Preparation::Missing),
+        result => result?,
+    }
+    if !matches_client()? {
+        return Err(io::Error::other(
+            "此 TUN 服务绑定到其他用户或 Mirage 目录，请确认归属后手动重新绑定",
+        ));
+    }
+    let Some(revision) =
+        registry::read_string(Root::LocalMachine, REGISTRY_KEY, "ComponentRevision")?
+    else {
+        return Ok(Preparation::Legacy);
     };
-    check().unwrap_or(false)
+    let revision = revision
+        .parse::<u32>()
+        .map_err(|_| io::Error::other("已安装的 TUN 组件版本记录无效"))?;
+    Ok(if revision < mirage_ipc::update::COMPONENT_VERSION {
+        Preparation::Update
+    } else {
+        Preparation::Ready
+    })
+}
+
+pub fn update_failure() -> io::Result<Option<String>> {
+    Ok(
+        registry::read_string(Root::LocalMachine, REGISTRY_KEY, "LastUpdateError")?
+            .filter(|message| !message.is_empty()),
+    )
 }
 
 /// Called before Inno removes files. Cancellation/failure aborts uninstallation.

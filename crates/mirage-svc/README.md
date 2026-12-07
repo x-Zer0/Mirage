@@ -2,7 +2,7 @@
 
 Mirage 的 Windows TUN 辅助服务，生成 **`mirage-svc.exe`**，注册服务名为 **`MirageSvc`**。以 **LocalSystem** 身份管理启用 TUN 的 Mihomo 内核，让 `Mirage.exe` 保持普通用户权限运行。
 
-服务按需安装，启动类型为手动。首次启用 TUN 时由主程序说明并通过 UAC 调用安装入口；普通代理模式由主程序直接管理内核。
+服务按需安装，启动类型为手动。首次启用 TUN 或迁移旧版服务时由主程序通过 UAC 调用安装入口。之后在连接时从原安装目录读取签名更新并切换服务，普通代理模式由主程序直接管理内核。
 
 ## 核心职责
 
@@ -19,6 +19,7 @@ Mirage 的 Windows TUN 辅助服务，生成 **`mirage-svc.exe`**，注册服务
 | --- | --- |
 | [src/main.rs](src/main.rs) | 命令行分派与服务入口 |
 | [src/install.rs](src/install.rs) | 安装、更新、卸载及受保护文件复制 |
+| [src/update.rs](src/update.rs) | 校验随包签名更新，切换服务目录，处理失败回滚和中断恢复 |
 | [src/service.rs](src/service.rs) | Windows 服务控制管理器（SCM）接入与停止通知 |
 | [src/pipe.rs](src/pipe.rs) | 管道鉴权、握手、会话与请求分派 |
 | [src/core.rs](src/core.rs) | 配置复核、内核状态与启动 / 重载 / 停止协调 |

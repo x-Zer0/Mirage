@@ -3,7 +3,7 @@ Mirage 便携版（免安装 ZIP）
 
 开始使用
 1. 将 ZIP 完整解压到固定目录，再运行 Mirage.exe。不要直接在压缩包内运行。
-2. 保留同目录的 mirage-svc.exe、core 和 licenses 文件夹。
+2. 保留同目录的 mirage-svc.exe、tun-update.json、tun-update.sig、core 和 licenses 文件夹。
 3. 普通订阅、节点切换、测速、HTTP / SOCKS 和系统代理均可使用，无需安装主程序。
 
 用户数据与凭据
@@ -14,6 +14,7 @@ Mirage 便携版（免安装 ZIP）
 
 TUN 与开机启动
 首次开启 TUN 时仍会提示安装辅助服务，确认后请求 Windows 管理员授权。
+已有旧版服务首次迁移时也需要一次授权。此后用新版完整覆盖原目录，连接 TUN 时会自动验证并升级服务，成功后继续连接。
 服务安装到 %ProgramFiles%\Mirage\mirage-svc，TUN 工作数据保存到 %ProgramData%\Mirage\tun-home。
 解压或普通运行不会安装服务；取消授权则保持原有连接方式。
 启用开机启动会写入当前用户启动项，路径应保持固定。

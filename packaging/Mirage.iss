@@ -48,6 +48,8 @@ Name: desktopicon; Description: "创建桌面快捷方式"; Flags: unchecked
 [Files]
 Source: "{#StageDir}\Mirage.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mirage-svc.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\tun-update.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\tun-update.sig"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\core\*"; DestDir: "{app}\core"; Flags: ignoreversion
 Source: "{#StageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion

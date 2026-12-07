@@ -22,3 +22,4 @@ pub mod core_log;
 pub mod known_folder;
 pub mod rolling;
 pub mod service;
+pub mod update;

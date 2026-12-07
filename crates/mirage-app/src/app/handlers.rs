@@ -81,6 +81,18 @@ impl AppCore {
 
     pub(super) fn handle_internal(&mut self, msg: Internal) {
         match msg {
+            Internal::TunProgress(generation, label, reply) => {
+                let current = generation == self.generation;
+                if current {
+                    self.view.service_progress = label;
+                    self.view_dirty = true;
+                    if label.is_none() {
+                        self.view.service_installed =
+                            crate::platform::windows::service::installed();
+                    }
+                }
+                let _ = reply.send(current);
+            }
             Internal::Connections(epoch, rows) => self.on_connections(epoch, rows),
             Internal::LogStreamStatus(generation, status) => {
                 if generation == self.live.epoch {

@@ -20,6 +20,8 @@ pwsh -File scripts/package.ps1 -Iscc 'D:\Tools\Inno Setup\ISCC.exe' -CargoAbout 
 
 脚本校验并复用已下载的官方核心 / geodata，缺失时按固定 SHA256 下载；锁定依赖构建整个 workspace，生成许可证清单，再编译安装包并使用 PowerShell 自带 `Compress-Archive` 生成便携 ZIP，无需额外压缩工具。首次执行 cargo-about 若提示缺少其他平台 crate，先在联网环境执行一次 `cargo fetch --locked`，之后许可证生成使用 `--offline --locked --fail`。
 
+本地执行 `.\scripts\package.ps1` 时，脚本优先使用环境变量 `MIRAGE_TUN_SIGNING_KEY`。未设置时，脚本使用当前 Windows 账户解密 `%LOCALAPPDATA%\Mirage-Release\tun-signing-key.dpapi`。如果加密文件位于其他目录，使用 `-SigningKeyFile <文件路径>` 指定它，该参数优先于环境变量。文件格式为当前用户 DPAPI 加密的 PKCS#8 DER。GitHub Actions 使用 `release` 环境中的同名 secret。本地与 CI 沿用同一把发布密钥，具体格式见下方「TUN 发布签名」。打包时随包的 helper 会复验签名和六个组件文件。
+
 输出：
 
 - `dist/Mirage-<版本>-windows-x64-setup.exe`
@@ -27,7 +29,27 @@ pwsh -File scripts/package.ps1 -Iscc 'D:\Tools\Inno Setup\ISCC.exe' -CargoAbout 
 - 两个产物分别附同名 `.exe.sha256` / `.zip.sha256` 校验文件。
 - `target/package/<版本>-<随机标识>/` 留存独立打包目录，包含安装版公共文件及 `payload-sha256.txt`；其下 `portable/Mirage/` 为便携版目录，独立清单还覆盖便携版说明，便于核对实际入包文件。用于安装器编译的 `app.ico` 不额外放入 ZIP。
 
-`-SkipBuild` 仅用于已完成本次 release 构建后的重新打包；`-StageOnly` 只准备公共目录、不调用安装器编译器，也不输出 EXE / ZIP；正常构建和 `-SkipBuild` 重打包均同时输出两种产物。`cargo build` 本身仅编译程序，分发统一使用上述打包入口。版本来自 Cargo metadata；主程序和服务版本必须一致，核心哈希必须与 `crates/mirage-ipc/src/binary.rs` 一致。四份 geodata 和核心压缩包的固定值集中在 `scripts/core-assets.psd1`，下载和打包复用它。geodata 下载固定到上游 [2026-10-21 快照提交](https://github.com/MetaCubeX/meta-rules-dat/tree/eed74d50aa6083d028110ed3feaf37f5e3070d9d)，使用该提交的 raw 文件地址及各自 SHA256，不受 latest release 滚动更新影响。更新时必须同时核对提交 ID、四份文件哈希和随包来源说明。
+`-SkipBuild` 仅用于已使用同一公钥完成本次 release 构建后的重新打包；`-StageOnly` 只准备公共目录。分发包版本来自 Cargo metadata。核心哈希必须与 `crates/mirage-ipc/src/binary.rs` 一致。四份 geodata 和核心压缩包的固定值集中在 `scripts/core-assets.psd1`，下载和打包复用它。geodata 下载固定到上游 [2026-10-21 快照提交](https://github.com/MetaCubeX/meta-rules-dat/tree/eed74d50aa6083d028110ed3feaf37f5e3070d9d)，更新时必须同时核对提交 ID、四份文件哈希和随包来源说明。
+
+## TUN 发布签名
+
+发布者一次性创建 ECDSA P-256 密钥，并在受保护的密钥库中备份。生成示例将 PKCS#8 私钥直接写入 GitHub 的 `release` 环境 secret。先登录 GitHub CLI 并选择目标仓库，限制该环境仅允许可信发布分支和标签。
+
+```powershell
+$key = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+try {
+    $env:MIRAGE_TUN_SIGNING_KEY = [Convert]::ToBase64String($key.ExportPkcs8PrivateKey())
+    $env:MIRAGE_TUN_SIGNING_KEY | gh secret set MIRAGE_TUN_SIGNING_KEY --env release
+    # 此时通过发布者的密钥库备份同一密钥。本地打包也从密钥库注入同名环境变量。
+} finally {
+    $key.Dispose()
+    Remove-Item Env:MIRAGE_TUN_SIGNING_KEY -ErrorAction SilentlyContinue
+}
+```
+
+每个正式版本沿用同一密钥。打包脚本从私钥推导 SEC1 非压缩公钥，通过 `MIRAGE_TUN_PUBLIC_KEY` 将其编入程序。私钥仅供打包进程签名，禁止提交至仓库。常规静态检查无需签名密钥。若主动更换信任根，既有安装需要通过管理员授权重新建立信任。
+
+TUN 组件版本位于 `crates/mirage-ipc/src/update.rs` 的 `COMPONENT_VERSION`。发布服务实现、特权配置策略、协议、Mihomo 或随包 geodata 的变更时递增它。仅改界面时沿用组件版本，现有服务即可继续使用。每次发布以新组件号交付修复，避免复用旧号发布有行为差异的组件。
 
 ## GitHub Actions
 
@@ -38,6 +60,8 @@ pwsh -File scripts/package.ps1 -Iscc 'D:\Tools\Inno Setup\ISCC.exe' -CargoAbout 
 ```text
 Mirage.exe
 mirage-svc.exe
+tun-update.json
+tun-update.sig
 core/
   mihomo.exe
   GEOIP.metadb
@@ -58,9 +82,9 @@ THIRD-PARTY-NOTICES.txt
 payload-sha256.txt
 ```
 
-安装过程不创建、启动或升级 MirageSvc。TUN 每次启动默认关闭。首次开启 TUN，或者检测到服务归属路径 / 用户、应用版本、helper SHA256 不匹配时，先显示安装 / 更新说明，确认后再 UAC。只有授权及安装成功后才继续启用；取消保持原有模式。普通订阅、系统代理模式无需安装服务，离线安装后可导入本地 YAML。
+首次开启 TUN 时按提示授权。升级自尚未支持签名更新的旧服务时，连接流程会引导一次管理员授权。以后在原目录升级应用，TUN 连接前会自动更新需要升级的组件并继续连接。普通订阅、系统代理模式无需安装服务，离线安装后可导入本地 YAML。
 
-辅助服务经现有安装 helper 复制到 `%ProgramFiles%\Mirage\mirage-svc`，核心和 geodata 同时进入受保护目录，服务保持 LocalSystem / Manual。升级后首次开启 TUN 再更新受保护副本；安装器不会为此预先提权。服务仍绑定单个安装用户和 Mirage.exe 的规范路径。
+辅助服务、核心和 geodata 安装到受保护的系统目录，服务保持 LocalSystem / Manual。服务校验随包清单签名和文件 SHA256，并继续绑定首次安装用户和 Mirage.exe 的规范路径。
 
 ## 升级和卸载
 
@@ -72,11 +96,11 @@ payload-sha256.txt
 
 ## 便携版使用、更新与移除
 
-ZIP 内只有顶层 `Mirage/` 文件夹；完整解压后运行其中的 `Mirage.exe`，保留 `mirage-svc.exe`、`core/` 和 `licenses/`。额外附带的 `README-portable.txt` 说明数据位置、TUN、更新和移除步骤。解压不创建快捷方式、Windows 应用卸载项或辅助服务。普通代理、订阅、节点、测速等运行逻辑与安装版一致；首次启用 TUN 仍提示安装 / 更新服务并请求 UAC。
+ZIP 内只有顶层 `Mirage/` 文件夹。完整解压后运行其中的 `Mirage.exe`，保留服务程序、更新清单及其签名、`core/` 和 `licenses/`。额外附带的 `README-portable.txt` 说明数据位置、TUN、更新和移除步骤。解压不创建快捷方式、Windows 应用卸载项或辅助服务。普通代理、订阅、节点、测速等运行逻辑与安装版一致。
 
 这是主程序免安装分发。设置、订阅、缓存和日志仍在 `%LOCALAPPDATA%\Mirage`，与同一用户的安装版共用；同一用户仅运行一个 Mirage 实例。账号及订阅凭据使用 Windows 凭据管理器 / 当前用户 DPAPI，不随程序目录自动迁移到其他电脑或用户；不引入程序旁的 `data/` 模式。
 
-更新前从托盘正常退出，或运行 `.\Mirage.exe --quit`，等待代理恢复和内核退出，再完整替换文件。移动目录后手动启动可修复已启用的开机启动项；服务绑定用户及客户端路径，下一次开启 TUN 可能再次请求 UAC 更新路径 / 版本。安装版和便携版共用同名服务，切换运行路径也适用此规则。
+更新前从托盘正常退出，或运行 `.\Mirage.exe --quit`，等待代理恢复和内核退出，再完整覆盖原目录。移动目录后手动启动可修复已启用的开机启动项。切换安装位置或用户后，服务归属变更需要手动确认并授权。
 
 移除前在设置中关闭开机启动；若安装过 TUN 服务，关闭 TUN 后在设置中卸载服务（需要管理员授权），再从托盘退出并删除程序目录。只删除文件夹不会清理服务、启动项或用户数据；同一用户的安装版也会使用这些数据和服务，移除前需确认是否仍要保留。
 
@@ -87,6 +111,6 @@ ZIP 内只有顶层 `Mirage/` 文件夹；完整解压后运行其中的 `Mirage
 - Slint 使用 Royalty-free 2.0，诊断页已有 AboutSlint；随包带原文。cargo-about 对 LicenseRef 自定义名称不生成正文段，Slint 的正文、版本和组件声明由独立文件提供；`about.toml` 用原文 SHA256 固定选择依据，不把它错误标成 GPL 或 MIT。
 - Rust 依赖清单覆盖 Windows x64 workspace 的运行时依赖，排除纯构建 / 开发依赖及 `publish=false` 的本项目代码。普通 SPDX 许可证正文、归属、版本和源码地址由 cargo-about 自动生成；未知许可会中止打包。
 - geodata 保留上游项目和数据来源归属，GeoLite2 ASN 附 MaxMind、CC BY-SA 4.0 声明。Lucide、安装器的许可也随包提供。
-- 当前产物未签名，不生成自签证书，不宣称已通过 SmartScreen。正式签名证书可用后再加入 Authenticode 流程，并启用 §11.7 的签名身份校验。
+- TUN 清单使用独立发布密钥签名。Windows 安装包和可执行文件尚未进行 Authenticode 签名。
 
 实测记录和待验收范围见 [M8 验收记录](acceptance/M8.md)。

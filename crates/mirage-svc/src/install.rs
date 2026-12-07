@@ -28,7 +28,7 @@ use mirage_ipc::service::EXE_NAME;
 pub use mirage_ipc::service::NAME as SERVICE_NAME;
 const DISPLAY_NAME: &str = SERVICE_NAME;
 
-const CORE_FILES: [&str; 5] = [
+pub(crate) const CORE_FILES: [&str; 5] = [
     "mihomo.exe",
     "GEOIP.metadb",
     "GEOSITE.dat",
@@ -52,47 +52,87 @@ pub fn install(client_exe: &Path, user_sid: &str, source_core: &Path) -> anyhow:
         anyhow::bail!("安装用户 SID 不合法");
     }
 
-    if hash_file(&source_core.join("mihomo.exe"))? != EXPECTED_SHA256 {
-        anyhow::bail!("安装源不是固定 SHA256 的官方 Mihomo");
-    }
-    for name in CORE_FILES {
-        if !source_core.join(name).is_file() {
-            anyhow::bail!("安装源缺少 {name}");
-        }
-    }
-    stop_service()?;
     let install_dir = paths::install_dir()?;
-    let data_dir = mirage_ipc::known_folder::service_data()?;
-    // Lock the parents before creating children or copying privileged payloads.
     secure_dir(install_dir.parent().unwrap(), user_sid)?;
+    let _lock = crate::update::mutation_lock()?;
     secure_dir(&install_dir, user_sid)?;
-    secure_dir(&data_dir, user_sid)?;
-    let tun_home = paths::tun_home()?;
-    secure_dir(&tun_home, user_sid)?;
-    secure_dir(&tun_home.join("logs"), user_sid)?;
-    secure_dir(paths::log_file()?.parent().unwrap(), user_sid)?;
-    copy_verified(&std::env::current_exe()?, &install_dir.join(EXE_NAME))?;
-    for name in CORE_FILES {
-        copy_verified(&source_core.join(name), &install_dir.join(name))?;
-        if name != "mihomo.exe" {
-            copy_verified(&install_dir.join(name), &tun_home.join(name))?;
-        }
-    }
-    if hash_file(&install_dir.join("mihomo.exe"))? != EXPECTED_SHA256 {
-        anyhow::bail!("复制后内核 SHA256 不匹配");
-    }
-    record::save(&record::InstallRecord {
+    secure_children(&install_dir, user_sid)?;
+    let (previous, target) = crate::update::install_slots()?;
+    secure_dir(&target, user_sid)?;
+    stage_install(source_core, &target)?;
+    let new = record::InstallRecord {
         client_exe: std::fs::canonicalize(client_exe)?
             .to_string_lossy()
             .into_owned(),
         user_sid: user_sid.into(),
         version: env!("CARGO_PKG_VERSION").into(),
         core_sha256: EXPECTED_SHA256.into(),
-    })?;
-    create_service()?;
-    grant_start(user_sid)?;
-    start_service()?;
+    };
+    let old = record::load().ok();
+    stop_service()?;
+    crate::update::reset_pending()?;
+    if let Err(error) = activate_install(&target, &new) {
+        if let (Some(previous), Some(old)) = (previous, old) {
+            stop_service()?;
+            restore_install(&previous, &old)?;
+        }
+        return Err(error);
+    }
+    record::update_error("")?;
     Ok(())
+}
+
+fn stage_install(source: &Path, target: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    copy_verified(&std::env::current_exe()?, &target.join(EXE_NAME))?;
+    for name in CORE_FILES {
+        copy_verified(&source.join(name), &target.join(name))
+            .with_context(|| format!("无法准备 TUN 组件 {name}"))?;
+    }
+    if mirage_ipc::update::signed_build() {
+        let exe = std::env::current_exe()?;
+        mirage_ipc::update::verify_release_files(exe.parent().unwrap(), |name| {
+            target.join(Path::new(name).file_name().unwrap())
+        })?;
+        return Ok(());
+    }
+    anyhow::ensure!(
+        hash_file(&target.join("mihomo.exe"))? == EXPECTED_SHA256,
+        "复制后内核 SHA256 不匹配"
+    );
+    Ok(())
+}
+
+fn activate_install(target: &Path, new: &record::InstallRecord) -> anyhow::Result<()> {
+    let data = mirage_ipc::known_folder::service_data()?;
+    secure_dir(&data, &new.user_sid)?;
+    secure_children(&data, &new.user_sid)?;
+    let tun_home = paths::tun_home()?;
+    for dir in [
+        &tun_home,
+        &tun_home.join("logs"),
+        paths::log_file()?.parent().unwrap(),
+    ] {
+        secure_dir(dir, &new.user_sid)?;
+    }
+    atomic::write(&tun_home.join("service-component"), b"")?;
+    record::save(new)?;
+    create_service(&target.join(EXE_NAME))?;
+    grant_start(&new.user_sid)?;
+    start_service()?;
+    crate::update::wait_ready(mirage_ipc::update::COMPONENT_VERSION)
+}
+
+fn restore_install(previous: &Path, old: &record::InstallRecord) -> anyhow::Result<()> {
+    create_service(&previous.join(EXE_NAME))?;
+    record::save(old)?;
+    grant_start(&old.user_sid)?;
+    let home = paths::tun_home()?;
+    for name in &CORE_FILES[1..] {
+        copy_verified(&previous.join(name), &home.join(name))?;
+    }
+    atomic::write(&home.join("service-component"), b"")?;
+    start_service()
 }
 
 /// Reject junctions/symlinks before elevated writes, including pre-existing children.
@@ -102,7 +142,6 @@ fn secure_dir(path: &Path, sid: &str) -> anyhow::Result<()> {
     }
     std::fs::create_dir_all(path)?;
     acl::lock_tun_home(path, sid)?;
-    secure_children(path, sid)?;
     Ok(())
 }
 fn secure_children(path: &Path, sid: &str) -> anyhow::Result<()> {
@@ -116,7 +155,7 @@ fn secure_children(path: &Path, sid: &str) -> anyhow::Result<()> {
     }
     Ok(())
 }
-fn reject_reparse(path: &Path) -> io::Result<()> {
+pub(crate) fn reject_reparse(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_attributes() & 0x400 != 0 => {
@@ -128,6 +167,7 @@ fn reject_reparse(path: &Path) -> io::Result<()> {
     }
 }
 pub fn uninstall() -> anyhow::Result<()> {
+    let _lock = crate::update::mutation_lock()?;
     stop_service()?;
     remove_service()?;
     if let Ok(dir) = paths::install_dir() {
@@ -151,14 +191,14 @@ pub fn uninstall() -> anyhow::Result<()> {
 
 /// Copies through a temp file, then replaces, so a running previous version
 /// is not left half-written.
-fn copy_verified(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn copy_verified(source: &Path, target: &Path) -> io::Result<()> {
     reject_reparse(target)?;
     let data = std::fs::read(source)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match atomic::write(target, &data) {
             Err(e)
-                if e.kind() == io::ErrorKind::PermissionDenied
+                if matches!(e.raw_os_error(), Some(5 | 32 | 33))
                     && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -167,8 +207,7 @@ fn copy_verified(source: &Path, target: &Path) -> io::Result<()> {
         }
     }
 }
-fn create_service() -> anyhow::Result<()> {
-    let exe = paths::service_exe()?;
+fn create_service(exe: &Path) -> anyhow::Result<()> {
     let binary = format!("\"{}\"", exe.display());
     // SAFETY: SCM handles are closed on every path; strings are NUL-terminated.
     unsafe {
@@ -228,7 +267,7 @@ fn create_service() -> anyhow::Result<()> {
     }
 }
 
-fn start_service() -> anyhow::Result<()> {
+pub(crate) fn start_service() -> anyhow::Result<()> {
     // SAFETY: handles closed on both paths.
     unsafe {
         let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
@@ -249,7 +288,7 @@ fn start_service() -> anyhow::Result<()> {
     }
 }
 
-fn stop_service() -> anyhow::Result<()> {
+pub(crate) fn stop_service() -> anyhow::Result<()> {
     // SAFETY: handles closed on both paths.
     unsafe {
         let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)

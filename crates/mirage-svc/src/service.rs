@@ -45,6 +45,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let result = run();
     if result.is_err() {
         log::error("service stopped with an error");
+        if let Err(error) = crate::update::recover(false) {
+            log::warn(&format!("service update recovery: {error:#}"));
+        }
     }
     report(SERVICE_STOPPED, if result.is_err() { 1 } else { 0 });
 }
@@ -57,16 +60,20 @@ fn run() -> anyhow::Result<()> {
     STATUS.store(status.0 as usize, Ordering::SeqCst);
     report(SERVICE_START_PENDING, 0);
     log::init(paths::log_file()?);
+    crate::update::prepare_home()?;
     let shell = Arc::new(CoreShell::default());
     shell.clean_leftover();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    report(SERVICE_RUNNING, 0);
     let result = runtime.block_on(pipe::serve(shell.clone()));
     let _ = shell.stop();
     result
+}
+
+pub(crate) fn ready() {
+    report(SERVICE_RUNNING, 0);
 }
 
 unsafe extern "system" fn control(

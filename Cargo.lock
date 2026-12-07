@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "mirage-app"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -2814,10 +2814,11 @@ dependencies = [
 
 [[package]]
 name = "mirage-ipc"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "hex",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2829,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "mirage-svc"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "hex",

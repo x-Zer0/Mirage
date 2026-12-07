@@ -59,7 +59,7 @@ pub struct PreparedStart {
     revision: RevisionId,
     mixed_port: u16,
     allow_lan: bool,
-    tun: bool,
+    pub(super) tun: bool,
     controller_addr: SocketAddr,
     secret: String,
     user: UserOverlay,
@@ -117,7 +117,11 @@ pub async fn start_prepared(
     binary: &CoreBinary,
     generation: u64,
     req: PreparedStart,
+    setup: super::tun::TunSetup,
 ) -> AppResult<Running> {
+    if req.tun {
+        setup.ensure(&layout.bundled_core).await?;
+    }
     if !req.tun
         && layout.recovery.join("tun.json").exists()
         && crate::platform::windows::service::installed()

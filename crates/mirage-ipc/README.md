@@ -28,7 +28,7 @@ Mirage 主程序与 TUN 辅助服务共用的 Rust 库，统一通信协议、�
 
 - 管道名称：`\\.\pipe\mirage-svc`；管道连接、鉴权由两端各自实现。
 - 帧格式：**4 字节小端 JSON 正文长度 + UTF-8 JSON 正文**，正文上限为 **32 MiB**。
-- 首帧为 `Hello`，交换协议版本与程序版本；随后支持 `StartCore`、`ReloadCore`、`StopCore`、`Status` 和 `Cleanup`。
+- 首帧为 `Hello`，交换协议版本和程序版本。新版服务额外报告 TUN 组件版本，旧服务可通过该字段缺省识别。连接支持 `StartCore`、`ReloadCore`、`StopCore`、`Status`、`Cleanup`，新版空闲服务还接受无参数的 `UpdateService`。
 - 启动与重载传递 YAML 内容，不接受调用方指定的可执行文件或配置文件路径。
 
 修改消息结构或语义时同步更新两端；不兼容修改需递增 `PROTOCOL_VERSION`。修改配置策略时递增 `OVERLAY_VERSION`，用于标识配置修订所采用的策略版本。常量均以源码为准。

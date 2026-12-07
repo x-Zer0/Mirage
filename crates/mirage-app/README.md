@@ -32,7 +32,7 @@ Mirage 的 Windows 桌面主程序，使用 **Rust + Slint** 和软件渲染，�
 
 UI 通过 `Command` 消息提交操作，独立运行时线程中的应用 actor 统一编排业务，并通过 `AppStateView` 状态快照更新界面；网络请求和内核管理在后台执行。
 
-普通模式由主程序直接启动 Mihomo；TUN 模式通过命名管道交给 [mirage-svc](../mirage-svc/README.md) 管理高权限内核，服务安装 / 更新单独请求 UAC。主程序通过 [mirage-ipc](../mirage-ipc/README.md) 复用协议、配置策略和基础工具，不以 Rust 依赖方式引用 `mirage-svc`。
+普通模式由主程序直接启动 Mihomo。TUN 模式通过命名管道交给 [mirage-svc](../mirage-svc/README.md) 管理高权限内核，首次安装和旧版迁移请求 UAC，后续连接按需应用签名更新。主程序通过 [mirage-ipc](../mirage-ipc/README.md) 复用协议、配置策略和基础工具。
 
 ## 开发
 

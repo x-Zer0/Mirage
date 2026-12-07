@@ -108,6 +108,11 @@ pub enum Command {
 }
 
 pub(super) enum Internal {
+    TunProgress(
+        u64,
+        Option<&'static str>,
+        tokio::sync::oneshot::Sender<bool>,
+    ),
     Connections(u64, Vec<super::logs::ConnectionLog>),
     LogStreamStatus(u64, String),
     NodeSelected {

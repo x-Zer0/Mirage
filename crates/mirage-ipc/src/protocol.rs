@@ -1,8 +1,7 @@
 //! Wire format between the app and `MirageSvc` (DESIGN.md §11.7).
 //!
 //! A frame is a 4-byte little-endian body length followed by one JSON
-//! document. Requests never carry paths — only YAML content — so the service
-//! has no way to read or execute a file the user can write.
+//! document. The client cannot choose paths for privileged operations.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -38,6 +37,8 @@ pub enum Request {
     Status,
     /// Kills a leftover core recorded by an abnormal exit (§11.5).
     Cleanup,
+    /// Prepare the signed update in the registered client's distribution.
+    UpdateService,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -46,6 +47,9 @@ pub enum Response {
     Hello {
         protocol: u32,
         service_version: String,
+        /// Absent on services installed before signed component updates.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        component_revision: Option<u32>,
         status: ServiceStatus,
     },
     Started {
@@ -93,7 +97,7 @@ pub enum ErrorKind {
 impl ErrorKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::VersionMismatch => "辅助服务版本不一致，请更新服务",
+            Self::VersionMismatch => "TUN 辅助服务协议不兼容",
             Self::PolicyRejected => "配置包含不允许的设置",
             Self::CheckFailed => "配置校验失败",
             Self::CoreNotRunning => "辅助服务中没有运行中的内核",

@@ -17,6 +17,7 @@ mod pipe;
 mod process;
 mod record;
 mod service;
+mod update;
 
 use std::path::PathBuf;
 
@@ -28,6 +29,18 @@ fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("activate-update") => update::activate(),
+        Some("inspect-installed") => update::inspect_installed(),
+        Some("verify-update-bundle") => Ok(mirage_ipc::update::verify_release(
+            std::env::current_exe()?.parent().unwrap(),
+        )?),
+        Some("describe-update-bundle") => {
+            println!(
+                "{}",
+                mirage_ipc::update::describe_release(std::env::current_exe()?.parent().unwrap(),)?
+            );
+            Ok(())
+        }
         Some("install") => {
             let client = option(&args, "--client")
                 .map(PathBuf::from)

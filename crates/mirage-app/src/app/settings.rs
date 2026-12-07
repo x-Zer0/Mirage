@@ -481,6 +481,11 @@ impl AppCore {
             return;
         };
         let cmd = match retry {
+            Retry::EnableTun => Command::SetTun(true),
+            Retry::SwitchProfile(id) => {
+                self.begin_profile_switch(&id, true);
+                return;
+            }
             Retry::RestoreSystemProxy => Command::RetrySystemProxyRestore,
             Retry::Connect => {
                 if self.view.runtime != RuntimeStatus::Stopped

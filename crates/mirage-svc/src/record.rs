@@ -45,6 +45,23 @@ pub fn save(record: &InstallRecord) -> std::io::Result<()> {
     write_string(VALUE_CORE_SHA256, &record.core_sha256)
 }
 
+pub fn publish_version() -> std::io::Result<()> {
+    write_string(VALUE_VERSION, env!("CARGO_PKG_VERSION"))?;
+    write_string(VALUE_CORE_SHA256, mirage_ipc::binary::EXPECTED_SHA256)?;
+    write_string(
+        "ComponentRevision",
+        &mirage_ipc::update::COMPONENT_VERSION.to_string(),
+    )
+}
+
+pub fn revision() -> Option<u32> {
+    read_string("ComponentRevision").ok()?.parse().ok()
+}
+
+pub fn update_error(message: &str) -> std::io::Result<()> {
+    write_string("LastUpdateError", message)
+}
+
 pub fn remove() {
     // SAFETY: deleting a subkey under HKLM; a missing key is the success case.
     unsafe {

@@ -128,6 +128,8 @@ impl AccountView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retry {
     Connect,
+    EnableTun,
+    SwitchProfile(String),
     RestoreSystemProxy,
     UpdateProfile(String),
     RevalidateAccount(String),
@@ -213,6 +215,7 @@ pub fn stage_label(stage: &str) -> &'static str {
         "app.updates" => "订阅更新",
         "platform.secret" => "凭据存储",
         "app.settings" => "设置",
+        super::tun::SETUP => "TUN 辅助服务",
         "scripts" | "scripts.engine" | "scripts.chain" => "覆写脚本",
         _ => "",
     }
@@ -330,6 +333,7 @@ pub struct AppStateView {
     pub tun_active: bool,
     pub service_installed: bool,
     pub service_busy: bool,
+    pub service_progress: Option<&'static str>,
     pub connectivity: Connectivity,
     /// Effective mode: the user's choice, else what the running core reports.
     pub routing_mode: Option<RoutingMode>,

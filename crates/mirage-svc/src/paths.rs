@@ -5,10 +5,7 @@ pub fn tun_home() -> io::Result<PathBuf> {
     Ok(mirage_ipc::known_folder::service_data()?.join("tun-home"))
 }
 pub fn core_exe() -> io::Result<PathBuf> {
-    Ok(install_dir()?.join("mihomo.exe"))
-}
-pub fn service_exe() -> io::Result<PathBuf> {
-    Ok(install_dir()?.join(mirage_ipc::service::EXE_NAME))
+    Ok(std::env::current_exe()?.with_file_name("mihomo.exe"))
 }
 pub fn log_file() -> io::Result<PathBuf> {
     Ok(mirage_ipc::known_folder::service_data()?

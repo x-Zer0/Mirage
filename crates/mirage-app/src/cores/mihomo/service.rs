@@ -18,7 +18,10 @@ use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeClient},
     sync::{mpsc, oneshot, watch},
 };
-use windows::Win32::{Foundation::HANDLE, System::Pipes::GetNamedPipeServerProcessId};
+use windows::Win32::{
+    Foundation::HANDLE, Storage::FileSystem::SECURITY_IMPERSONATION,
+    System::Pipes::GetNamedPipeServerProcessId,
+};
 
 const STAGE: &str = "mihomo.service";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(95);
@@ -48,7 +51,7 @@ impl ServiceProcess {
         allow_lan: bool,
         journal_path: &std::path::Path,
     ) -> AppResult<Self> {
-        let mut pipe = connect(true).await?;
+        let (mut pipe, _) = connect(Purpose::Core).await?;
         // Only StartCore can create a TUN core; failed authentication cannot.
         atomic::write(journal_path, br#"{}"#).map_err(|e| AppError::storage(STAGE, e))?;
         let response = exchange(
@@ -161,31 +164,89 @@ async fn own_session(
 
 /// Checks the authenticated session without starting a core or changing routes.
 pub async fn check() -> AppResult<()> {
-    let mut pipe = connect(true).await?;
-    match exchange(&mut pipe, &Request::Status).await? {
+    let (mut pipe, _) = connect(Purpose::Core).await?;
+    check_status(&mut pipe).await
+}
+
+async fn check_status(pipe: &mut NamedPipeClient) -> AppResult<()> {
+    match exchange(pipe, &Request::Status).await? {
         Response::Status(_) => Ok(()),
         _ => Err(error("服务未返回内核状态")),
     }
 }
 pub async fn cleanup() -> AppResult<()> {
-    let mut pipe = connect(false).await?;
+    let (mut pipe, _) = connect(Purpose::Cleanup).await?;
     match exchange(&mut pipe, &Request::Cleanup).await? {
         Response::Ok => Ok(()),
         _ => Err(error("服务清理失败")),
     }
 }
 
-async fn connect(require_version: bool) -> AppResult<NamedPipeClient> {
-    service::start().map_err(|e| error(format!("辅助服务不可用，请在设置中安装/更新服务：{e}")))?;
+/// The reply acknowledges a verified, staged update. The replacement must
+/// independently authenticate and answer Status before the connection resumes.
+pub async fn update() -> AppResult<()> {
+    let (mut pipe, state) = connect(Purpose::Update).await?;
+    // A restart can finish committing an interrupted update during Hello.
+    if state == service::Preparation::Ready {
+        return check_status(&mut pipe).await;
+    }
+    if !matches!(
+        exchange(&mut pipe, &Request::UpdateService).await?,
+        Response::Ok
+    ) {
+        return Err(error("辅助服务未确认更新请求"));
+    }
+    drop(pipe);
+    let wait = async {
+        loop {
+            if let Some(reason) = service::update_failure().map_err(error)? {
+                return Err(error(reason));
+            }
+            if service::preparation().map_err(error)? == service::Preparation::Ready
+                && check().await.is_ok()
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(200), wait)
+        .await
+        .map_err(|_| error("等待新版 TUN 辅助服务启动超时"))?
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Core,
+    Cleanup,
+    Update,
+    Inspect,
+}
+
+pub async fn inspect() -> AppResult<service::Preparation> {
+    Ok(connect(Purpose::Inspect).await?.1)
+}
+
+async fn connect(purpose: Purpose) -> AppResult<(NamedPipeClient, service::Preparation)> {
+    service::start().map_err(|e| error(format!("无法启动 TUN 辅助服务：{e}")))?;
+    let mut options = ClientOptions::new();
+    if purpose == Purpose::Update {
+        // Tokio adds SECURITY_SQOS_PRESENT. Only the authenticated updater
+        // needs to open the distribution with the calling user's permissions.
+        options.security_qos_flags(SECURITY_IMPERSONATION.0);
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut pipe = loop {
-        match ClientOptions::new().open(PIPE_NAME) {
+        match options.open(PIPE_NAME).and_then(|pipe| {
+            verify_server(&pipe)?;
+            Ok(pipe)
+        }) {
             Ok(pipe) => break pipe,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(error(e)),
             Err(e) if tokio::time::Instant::now() >= deadline => return Err(error(e)),
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     };
-    verify_server(&pipe)?;
     let response = exchange(
         &mut pipe,
         &Request::Hello {
@@ -194,27 +255,38 @@ async fn connect(require_version: bool) -> AppResult<NamedPipeClient> {
         },
     )
     .await?;
-    match response {
-        Response::Hello {
-            protocol,
-            service_version,
-            ..
-        } if !require_version
-            || (protocol == PROTOCOL_VERSION && service_version == env!("CARGO_PKG_VERSION")) =>
-        {
-            Ok(pipe)
-        }
-        Response::Hello { .. } => Err(error("辅助服务版本不一致，请在设置中更新服务")),
-        _ => Err(error("辅助服务握手失败")),
+    let Response::Hello {
+        protocol,
+        component_revision,
+        ..
+    } = response
+    else {
+        return Err(error("辅助服务握手失败"));
+    };
+    use service::Preparation;
+    let state = match component_revision {
+        None => Preparation::Legacy,
+        Some(v) if v < mirage_ipc::update::COMPONENT_VERSION => Preparation::Update,
+        Some(_) => Preparation::Ready,
+    };
+    if (state == Preparation::Ready && protocol != PROTOCOL_VERSION && purpose != Purpose::Cleanup)
+        || (state != Preparation::Ready && purpose == Purpose::Core)
+    {
+        return Err(AppError::new(
+            AppErrorKind::ServiceIncompatible,
+            STAGE,
+            "当前运行的组件无法与此版本的 Mirage 建立 TUN 连接",
+        ));
     }
+    Ok((pipe, state))
 }
 
-fn verify_server(pipe: &NamedPipeClient) -> AppResult<()> {
+fn verify_server(pipe: &NamedPipeClient) -> std::io::Result<()> {
     let mut pid = 0;
     // SAFETY: connected client handle with a valid PID output pointer.
     unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }
-        .map_err(error)?;
-    service::verify_process(pid).map_err(|e| error(format!("辅助服务身份校验失败：{e}")))
+        .map_err(std::io::Error::other)?;
+    service::verify_process(pid)
 }
 
 async fn exchange(pipe: &mut NamedPipeClient, request: &Request) -> AppResult<Response> {
@@ -224,7 +296,7 @@ async fn exchange(pipe: &mut NamedPipeClient, request: &Request) -> AppResult<Re
     };
     let timeout = if matches!(
         request,
-        Request::StartCore { .. } | Request::ReloadCore { .. }
+        Request::StartCore { .. } | Request::ReloadCore { .. } | Request::UpdateService
     ) {
         REQUEST_TIMEOUT
     } else {
@@ -238,7 +310,7 @@ async fn exchange(pipe: &mut NamedPipeClient, request: &Request) -> AppResult<Re
         let mapped = match kind {
             ErrorKind::PolicyRejected => AppErrorKind::PolicyRejected,
             ErrorKind::CheckFailed => AppErrorKind::ConfigCheckFailed,
-            ErrorKind::VersionMismatch => AppErrorKind::ServiceUnavailable,
+            ErrorKind::VersionMismatch => AppErrorKind::ServiceIncompatible,
             _ if matches!(request, Request::StartCore { .. }) => AppErrorKind::ServiceUnavailable,
             _ => AppErrorKind::Internal,
         };

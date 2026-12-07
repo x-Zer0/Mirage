@@ -24,6 +24,9 @@ use windows::{
 pub async fn serve(shell: Arc<CoreShell>) -> anyhow::Result<()> {
     let record = record::load()?;
     let mut pipe = create(&record.user_sid, true)?;
+    crate::update::recover(true)?;
+    crate::record::publish_version()?;
+    service::ready();
     while !service::stopping() {
         tokio::select! {
             result = pipe.connect() => result?,
@@ -66,17 +69,18 @@ async fn session(pipe: &mut NamedPipeServer, shell: Arc<CoreShell>) -> anyhow::R
         .context("receive Hello")?;
     let Request::Hello {
         protocol,
-        app_version,
+        app_version: _,
     } = hello
     else {
         anyhow::bail!("Hello required");
     };
-    let compatible = protocol == PROTOCOL_VERSION && app_version == env!("CARGO_PKG_VERSION");
+    let compatible = protocol == PROTOCOL_VERSION;
     protocol::send(
         pipe,
         &Response::Hello {
             protocol: PROTOCOL_VERSION,
             service_version: env!("CARGO_PKG_VERSION").into(),
+            component_revision: Some(mirage_ipc::update::COMPONENT_VERSION),
             status: shell.status(),
         },
     )
@@ -88,6 +92,28 @@ async fn session(pipe: &mut NamedPipeServer, shell: Arc<CoreShell>) -> anyhow::R
             result = tokio::time::timeout(Duration::from_secs(15), protocol::receive(pipe)) => result.context("owner lease expired")?.map_err(frame_error).context("receive request")?,
             _ = service::wait_stop() => return Ok(()),
         };
+        if matches!(request, Request::UpdateService) {
+            let result = if shell.status().running {
+                Err(anyhow::anyhow!("请先停止 TUN，再更新辅助服务"))
+            } else {
+                let handle = pipe.as_raw_handle() as usize;
+                tokio::task::spawn_blocking(move || crate::update::prepare(handle)).await?
+            };
+            let response = match &result {
+                Ok(_) => Response::Ok,
+                Err(e) => Response::Err {
+                    kind: ErrorKind::Io,
+                    detail: format!("{e:#}"),
+                },
+            };
+            let sent =
+                tokio::time::timeout(Duration::from_secs(5), protocol::send(pipe, &response)).await;
+            // Closing the worker's stdin releases it to restart the service.
+            drop(result);
+            sent.context("update response timeout")?
+                .map_err(frame_error)?;
+            return Ok(());
+        }
         let needs_version = matches!(
             request,
             Request::StartCore { .. } | Request::ReloadCore { .. }

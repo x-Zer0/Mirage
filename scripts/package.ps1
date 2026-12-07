@@ -8,7 +8,8 @@ param(
     [string]$Iscc,
     [string]$CargoAbout,
     [switch]$SkipBuild,
-    [switch]$StageOnly
+    [switch]$StageOnly,
+    [string]$SigningKeyFile
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
@@ -67,7 +68,57 @@ function Write-PayloadHashes([string]$Stage) {
     $lines | Set-Content -LiteralPath (Join-Path $Stage 'payload-sha256.txt') -Encoding utf8
 }
 
-function Initialize-Payload([string]$Stage, [string]$Release, [string]$CargoAbout) {
+function Open-UpdateSigningKey([string]$Encoded, [string]$KeyFile) {
+    if ($KeyFile -or -not $Encoded) {
+        if (-not $KeyFile) {
+            if ($env:GITHUB_ACTIONS -eq 'true') {
+                throw 'Set MIRAGE_TUN_SIGNING_KEY in the GitHub release environment. See docs/packaging.md.'
+            }
+            $KeyFile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Mirage-Release/tun-signing-key.dpapi'
+        }
+        if (-not (Test-Path -LiteralPath $KeyFile -PathType Leaf)) {
+            throw "TUN signing key not found at $KeyFile. Specify -SigningKeyFile or set MIRAGE_TUN_SIGNING_KEY."
+        }
+        try {
+            $der = [Security.Cryptography.ProtectedData]::Unprotect(
+                [IO.File]::ReadAllBytes($KeyFile), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        } catch [Security.Cryptography.CryptographicException] {
+            throw "Cannot decrypt $KeyFile. Use the Windows account and computer that protected this key."
+        }
+    } else {
+        $der = [Convert]::FromBase64String($Encoded)
+    }
+    $key = [Security.Cryptography.ECDsa]::Create()
+    try {
+        $consumed = 0
+        $key.ImportPkcs8PrivateKey($der, [ref]$consumed)
+        $public = $key.ExportParameters($false)
+        if ($consumed -ne $der.Length -or $public.Curve.Oid.Value -ne '1.2.840.10045.3.1.7') {
+            throw 'The TUN signing key must be a P-256 PKCS#8 private key.'
+        }
+        $env:MIRAGE_TUN_PUBLIC_KEY = [Convert]::ToHexString([byte[]](@(4) + $public.Q.X + $public.Q.Y))
+        return $key
+    } catch {
+        $key.Dispose()
+        throw
+    } finally {
+        [Array]::Clear($der, 0, $der.Length)
+    }
+}
+
+function Write-UpdateManifest([string]$Stage, [Security.Cryptography.ECDsa]$Key) {
+    $helper = Join-Path $Stage 'mirage-svc.exe'
+    $manifest = & $helper describe-update-bundle
+    if ($LASTEXITCODE -ne 0 -or -not $manifest) { throw 'Could not describe TUN release files.' }
+    $bytes = [Text.Encoding]::UTF8.GetBytes([string]$manifest)
+    $signature = $Key.SignData($bytes, [Security.Cryptography.HashAlgorithmName]::SHA256,
+        [Security.Cryptography.DSASignatureFormat]::IeeeP1363FixedFieldConcatenation)
+    [IO.File]::WriteAllBytes((Join-Path $Stage 'tun-update.json'), $bytes)
+    [IO.File]::WriteAllBytes((Join-Path $Stage 'tun-update.sig'), $signature)
+    Invoke-Checked $helper @('verify-update-bundle')
+}
+
+function Initialize-Payload([string]$Stage, [string]$Release, [string]$CargoAbout, [Security.Cryptography.ECDsa]$Key) {
     New-Item -ItemType Directory -Force -Path $stage, "$stage/core", "$stage/licenses" | Out-Null
     foreach ($name in @('Mirage.exe', 'mirage-svc.exe')) {
         Copy-Item -LiteralPath (Join-Path $release $name) -Destination $stage -Force
@@ -76,6 +127,7 @@ function Initialize-Payload([string]$Stage, [string]$Release, [string]$CargoAbou
     if (-not $icon) { throw 'Build-generated application icon missing.' }
     Copy-Item -LiteralPath $icon.FullName -Destination "$stage/app.ico" -Force
     Copy-Core $stage
+    Write-UpdateManifest $stage $Key
     Copy-Item -Path 'packaging/licenses/*' -Destination "$stage/licenses" -Recurse -Force
     Copy-Item -LiteralPath 'LICENSE' -Destination "$stage/licenses/Mirage-MIT.txt" -Force
     Copy-Item -LiteralPath 'packaging/THIRD-PARTY-NOTICES.txt' -Destination $stage -Force
@@ -103,7 +155,7 @@ function Write-ArtifactHash([string]$Path) {
 function New-PortableArchive([string]$Stage, [string]$Output, [string]$Version) {
     $portable = Join-Path $Stage 'portable/Mirage'
     New-Item -ItemType Directory -Force -Path $portable | Out-Null
-    foreach ($name in @('Mirage.exe', 'mirage-svc.exe', 'core', 'licenses', 'THIRD-PARTY-NOTICES.txt')) {
+    foreach ($name in @('Mirage.exe', 'mirage-svc.exe', 'tun-update.json', 'tun-update.sig', 'core', 'licenses', 'THIRD-PARTY-NOTICES.txt')) {
         Copy-Item -LiteralPath (Join-Path $Stage $name) -Destination $portable -Recurse -Force
     }
     Copy-Item -LiteralPath (Join-Path $Root 'packaging/README-portable.txt') -Destination $portable -Force
@@ -116,14 +168,20 @@ function New-PortableArchive([string]$Stage, [string]$Output, [string]$Version) 
     Write-Host "Portable: $archive"
 }
 
+if ($SigningKeyFile) { $SigningKeyFile = (Resolve-Path -LiteralPath $SigningKeyFile).ProviderPath }
 Push-Location $Root
+$signer = $null
+$encodedKey = $env:MIRAGE_TUN_SIGNING_KEY
+$previousPublicKey = $env:MIRAGE_TUN_PUBLIC_KEY
 try {
+    # Child build processes only need the public verification key.
+    $env:MIRAGE_TUN_SIGNING_KEY = $null
+    $signer = Open-UpdateSigningKey $encodedKey $SigningKeyFile
     $metadata = cargo metadata --locked --offline --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
     $app = $metadata.packages | Where-Object name -EQ mirage-app
-    $helper = $metadata.packages | Where-Object name -EQ mirage-svc
-    if ($app.version -ne $helper.version -or $app.version -notmatch '^\d+\.\d+\.\d+$') {
-        throw 'App and helper must have the same numeric release version.'
+    if ($app.version -notmatch '^\d+\.\d+\.\d+$') {
+        throw 'The application version must be a numeric release version.'
     }
     $hostInfo = rustc -vV
     if ($LASTEXITCODE -ne 0 -or -not ($hostInfo -contains 'host: x86_64-pc-windows-msvc')) {
@@ -145,7 +203,7 @@ try {
     }
     $release = Join-Path $metadata.target_directory 'release'
     $stage = Join-Path $Root ("target/package/$version-" + [Guid]::NewGuid().ToString('N'))
-    Initialize-Payload $stage $release $CargoAbout
+    Initialize-Payload $stage $release $CargoAbout $signer
     if ($StageOnly) { Write-Host "Staged: $stage"; return }
     $output = Join-Path $Root 'dist'
     New-Item -ItemType Directory -Force -Path $output | Out-Null
@@ -155,5 +213,8 @@ try {
     Write-Host "Installer: $setup"
     New-PortableArchive $stage $output $version
 } finally {
+    if ($signer) { $signer.Dispose() }
+    $env:MIRAGE_TUN_SIGNING_KEY = $encodedKey
+    $env:MIRAGE_TUN_PUBLIC_KEY = $previousPublicKey
     Pop-Location
 }

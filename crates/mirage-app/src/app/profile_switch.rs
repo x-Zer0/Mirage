@@ -1,7 +1,7 @@
 //! Validate and start a switch target before saving it as the selected profile.
 use super::runtime::{self, PreparedStart, Running};
 use super::script_status::ScriptCheck;
-use super::state::{Notice, RuntimeStatus, stage_label};
+use super::state::{Notice, Retry, RuntimeStatus, stage_label};
 use super::{AppCore, Internal, info_notice};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::domain::model::ProfileId;
@@ -35,7 +35,7 @@ impl AppCore {
         self.begin_profile_switch(id, connect_after);
     }
 
-    fn begin_profile_switch(&mut self, id: &str, connect_after: bool) {
+    pub(super) fn begin_profile_switch(&mut self, id: &str, connect_after: bool) {
         self.profile_switch_request += 1;
         self.profile_switch = None;
         if self.profiles.selected_id().is_some_and(|p| p == id) {
@@ -157,6 +157,7 @@ impl AppCore {
         self.connection_source = "切换配置";
         self.switch_in_flight = true;
         let generation = self.begin_start();
+        let setup = self.tun_setup();
         self.spawn(async move {
             if let Some(running) = running {
                 runtime::stop(running, &layout).await;
@@ -165,7 +166,8 @@ impl AppCore {
                 token: pending.token,
                 generation,
                 checked: pending.checked,
-                result: runtime::start_prepared(&layout, &binary, generation, prepared).await,
+                result: runtime::start_prepared(&layout, &binary, generation, prepared, setup)
+                    .await,
                 previous,
             }))
         });
@@ -187,6 +189,19 @@ impl AppCore {
             Ok(running) => (Some(running), None),
             Err(error) => (None, Some(error)),
         };
+        // Restoring another TUN snapshot would immediately repeat the same service action.
+        if let Some(error) = failure.as_ref().filter(|e| super::tun::setup_failed(e))
+            && previous.as_ref().is_none_or(|p| p.tun)
+        {
+            self.switch_in_flight = false;
+            self.on_started(generation, Err(error.clone()));
+            if token == self.profile_switch_request
+                && let Some(notice) = &mut self.view.notice
+            {
+                notice.retry = Some(Retry::SwitchProfile(checked.profile_id));
+            }
+            return;
+        }
         if token == self.profile_switch_request && checked == self.script_check(&checked.profile_id)
         {
             if let Some(running) = target {
@@ -235,13 +250,14 @@ impl AppCore {
     ) {
         let layout = self.layout.clone();
         let binary = self.binary.clone();
+        let setup = self.tun_setup();
         self.spawn(async move {
             if let Some(target) = target {
                 runtime::stop(target, &layout).await;
             }
             let result = match (binary, previous) {
                 (Some(binary), Ok(previous)) => {
-                    runtime::start_prepared(&layout, &binary, generation, previous).await
+                    runtime::start_prepared(&layout, &binary, generation, previous, setup).await
                 }
                 (_, Err(error)) => Err(error),
                 (None, _) => Err(AppError::new(
@@ -279,10 +295,12 @@ impl AppCore {
                     .unwrap_or_default();
                 self.record_operation("恢复配置", &name, "系统", "失败", &error.user_message());
                 self.view.runtime = RuntimeStatus::Failed("恢复配置失败".into());
-                self.view.notice = Some(Notice::error(format!(
-                    "恢复配置失败：{}",
-                    error.user_message()
-                )));
+                let notice = Notice::error(format!("恢复配置失败：{}", error.user_message()));
+                self.view.notice = Some(if super::tun::setup_failed(&error) {
+                    notice.with_retry(Retry::Connect)
+                } else {
+                    notice
+                });
                 self.refresh_scripts_view();
                 self.release_sysproxy();
             }
@@ -302,13 +320,16 @@ impl AppCore {
     fn reject_profile_switch(&mut self, id: &str, error: &AppError) {
         let name = self.profile_log_name(id);
         self.record_operation("切换配置", &name, "手动", "失败", &error.user_message());
-        self.view.notice = Some(
-            Notice::error(format!(
-                "无法切换到「{name}」，仍保留当前配置：{}",
-                error.user_message()
-            ))
-            .with_stage(stage_label(error.stage)),
-        );
+        let notice = Notice::error(format!(
+            "无法切换到「{name}」，仍保留当前配置：{}",
+            error.user_message()
+        ))
+        .with_stage(stage_label(error.stage));
+        self.view.notice = Some(if super::tun::setup_failed(error) {
+            notice.with_retry(Retry::SwitchProfile(id.to_owned()))
+        } else {
+            notice
+        });
     }
 
     fn commit_profile_switch(&mut self, id: &str) -> AppResult<()> {

@@ -62,7 +62,7 @@ impl Applied {
 pub fn apply(w: &MainWindow, s: &std::sync::Arc<AppStateView>, applied: &mut Applied) {
     let prev = applied.last.as_deref();
     applied.list.sync_test_order(s, prev);
-    apply_runtime(w, s, prev);
+    apply_runtime(w, s);
     apply_profiles(w, s, prev, &applied.list);
     apply_accounts(w, s, prev);
     apply_settings(w, s);
@@ -86,7 +86,7 @@ pub fn apply(w: &MainWindow, s: &std::sync::Arc<AppStateView>, applied: &mut App
     applied.last = Some(s.clone());
 }
 
-fn apply_runtime(w: &MainWindow, s: &AppStateView, prev: Option<&AppStateView>) {
+fn apply_runtime(w: &MainWindow, s: &AppStateView) {
     w.set_core_version(s.core_version.clone().into());
     let sidebar_status = if s.runtime.is_up() {
         let hours = s.connected_seconds / 3600;
@@ -96,7 +96,11 @@ fn apply_runtime(w: &MainWindow, s: &AppStateView, prev: Option<&AppStateView>) 
     } else {
         status_text(&s.runtime)
     };
-    w.set_status_text(status_text(&s.runtime).into());
+    w.set_status_text(
+        s.service_progress
+            .map_or_else(|| status_text(&s.runtime), str::to_owned)
+            .into(),
+    );
     w.set_sidebar_status_text(sidebar_status.into());
     w.set_running(s.runtime.is_up());
     w.set_failed(matches!(s.runtime, RuntimeStatus::Failed(_)));
@@ -111,10 +115,9 @@ fn apply_runtime(w: &MainWindow, s: &AppStateView, prev: Option<&AppStateView>) 
         );
     w.set_busy(busy);
     w.set_busy_text(
-        s.busy_tasks
-            .iter()
-            .next()
-            .cloned()
+        s.service_progress
+            .map(str::to_owned)
+            .or_else(|| s.busy_tasks.iter().next().cloned())
             .or_else(|| busy.then(|| status_text(&s.runtime)))
             .unwrap_or_default()
             .into(),
@@ -125,7 +128,7 @@ fn apply_runtime(w: &MainWindow, s: &AppStateView, prev: Option<&AppStateView>) 
     }
     w.set_system_proxy_active(s.system_proxy_active);
     w.set_system_proxy_restore_failed(s.system_proxy_restore_failed);
-    if prev.is_none_or(|p| p.tun_wanted != s.tun_wanted) {
+    if w.get_tun_wanted() != s.tun_wanted {
         w.set_tun_wanted(s.tun_wanted);
     }
     w.set_tun_active(s.tun_active);

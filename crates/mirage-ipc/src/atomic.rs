@@ -38,7 +38,8 @@ fn replace(from: &Path, to: &Path) -> io::Result<()> {
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
     }
-    .map_err(io::Error::other)
+    // MoveFileExW wraps GetLastError in HRESULT_FROM_WIN32.
+    .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
 }
 
 fn wide(p: &Path) -> Vec<u16> {

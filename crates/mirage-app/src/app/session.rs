@@ -69,6 +69,7 @@ impl AppCore {
         let checked = self.script_check(&profile.id);
         let layout = self.layout.clone();
         let generation = self.begin_start();
+        let setup = self.tun_setup();
         self.spawn(async move {
             if let Some(previous) = previous {
                 runtime::stop(previous, &layout).await;
@@ -77,7 +78,7 @@ impl AppCore {
             let check_error = prepared.as_ref().err().cloned();
             let result = match prepared {
                 Ok(prepared) => {
-                    runtime::start_prepared(&layout, &binary, generation, prepared).await
+                    runtime::start_prepared(&layout, &binary, generation, prepared, setup).await
                 }
                 Err(error) => Err(error),
             };
@@ -86,6 +87,7 @@ impl AppCore {
     }
 
     pub(super) fn begin_start(&mut self) -> u64 {
+        self.view.service_progress = None;
         self.reset_delay_tests();
         self.reset_connectivity();
         self.generation += 1;
@@ -174,7 +176,9 @@ impl AppCore {
                     e
                 };
                 self.update_tun_state(false);
-                if self.view.tun_wanted
+                let setup_failed = super::tun::setup_failed(&e);
+                if !setup_failed
+                    && self.view.tun_wanted
                     && self.view.runtime != RuntimeStatus::Restarting
                     && matches!(
                         e.kind,
@@ -186,7 +190,7 @@ impl AppCore {
                     self.view.notice = Some(error_notice(&e.append("；正在恢复普通代理模式")));
                     return;
                 }
-                if self.view.runtime == RuntimeStatus::Restarting {
+                if self.view.runtime == RuntimeStatus::Restarting && !setup_failed {
                     self.schedule_restart(e.user_message());
                 } else {
                     // A failed user connect may follow a crash; never leave the
@@ -228,6 +232,7 @@ impl AppCore {
     }
 
     pub(super) fn finish_disconnect(&mut self) {
+        self.view.service_progress = None;
         self.cancel_queued_revision();
         self.view_dirty = true;
         self.connected_since = None;

@@ -53,9 +53,9 @@ Get-FileHash .\Mirage-0.2.0-windows-x64-setup.exe -Algorithm SHA256
 Get-Content .\Mirage-0.2.0-windows-x64-setup.exe.sha256
 ```
 
-无需配置个人 PAT 或额外 Secrets。工作流默认只有 `contents: read`，仅 `release` job 声明 `contents: write`。仓库 / 组织需允许 GitHub Actions、所用的固定 Action 提交和托管 runner；若发布返回 403，检查组织权限策略和标签 / Release 保护规则。不要为此把 PAT 放入 YAML。
+手动打包和标签发布需要在 `release` 环境配置 `MIRAGE_TUN_SIGNING_KEY`，并限制可使用该环境的分支及标签。密钥格式、备份及组件版本维护见[打包说明](packaging.md#tun-发布签名)。静态检查无需密钥。工作流默认只有 `contents: read`，仅 `release` job 声明 `contents: write`。仓库 / 组织需允许 GitHub Actions、所用的固定 Action 提交和托管 runner；若发布返回 403，检查组织权限策略和标签 / Release 保护规则。
 
-当前安装包沿用项目的未签名状态；签名接入后需要在最终压缩、生成 SHA256 前完成，以保证校验值对应实际发布文件。
+两种分发格式都带有同一份已签名的 TUN 更新清单。当前安装包和 EXE 尚未进行 Authenticode 签名。
 
 ## 失败后处理
 

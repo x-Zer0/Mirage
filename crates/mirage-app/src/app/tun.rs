@@ -1,12 +1,118 @@
-//! TUN toggling is a restart transaction; installation is an explicit UAC step.
-use super::{AppCore, Internal, error_notice, info_notice, state::RuntimeStatus};
-use crate::{
-    domain::error::{AppError, AppErrorKind},
-    platform::windows::service,
-};
+//! Prepare the privileged service before applying a TUN request.
+use super::state::{Retry, RuntimeStatus};
+use super::{AppCore, Internal, error_notice, info_notice};
+use crate::domain::error::{AppError, AppErrorKind, AppResult};
+use crate::platform::windows::service::{self, Preparation};
+use std::path::PathBuf;
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+pub(super) const SETUP: &str = "app.tun.setup";
+// A superseded connect may still be waiting on UAC when the next one starts.
+static MAINTENANCE: Mutex<()> = Mutex::const_new(());
+
+pub(super) fn setup_failed(error: &AppError) -> bool {
+    error.stage == SETUP || error.kind == AppErrorKind::ServiceIncompatible
+}
+
+pub(super) struct TunSetup {
+    generation: u64,
+    tx: mpsc::UnboundedSender<Internal>,
+}
+
+impl TunSetup {
+    /// Ask the actor before continuing a potentially long-running connection attempt.
+    async fn progress(&self, label: Option<&'static str>) -> AppResult<()> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(Internal::TunProgress(self.generation, label, reply));
+        if answer.await.unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(AppError::new(
+                AppErrorKind::Cancelled,
+                SETUP,
+                "连接请求已结束",
+            ))
+        }
+    }
+
+    pub(super) async fn ensure(&self, source: &std::path::Path) -> AppResult<()> {
+        let _guard = MAINTENANCE.lock().await;
+        let state = preparation().await?;
+        let label = match state {
+            Preparation::Ready => return self.progress(None).await,
+            Preparation::Missing => "正在安装 TUN 辅助服务，等待管理员授权…",
+            Preparation::Legacy => "正在升级旧版 TUN 辅助服务，等待管理员授权…",
+            Preparation::Update => "正在更新 TUN 辅助服务…",
+        };
+        self.progress(Some(label)).await?;
+        let result = match state {
+            Preparation::Update => crate::cores::mihomo::service::update()
+                .await
+                .map_err(at_setup),
+            _ => install_and_check(source.to_owned()).await,
+        };
+        self.progress(None).await?;
+        result
+    }
+}
+
+async fn preparation() -> AppResult<Preparation> {
+    let registered = tokio::task::spawn_blocking(service::preparation)
+        .await
+        .map_err(setup_error)?
+        .map_err(setup_error)?;
+    match registered {
+        Preparation::Ready | Preparation::Update => crate::cores::mihomo::service::inspect()
+            .await
+            .map_err(at_setup),
+        _ => Ok(registered),
+    }
+}
+
+fn at_setup(mut error: AppError) -> AppError {
+    error.stage = SETUP;
+    error
+}
+
+fn setup_error(e: impl std::fmt::Display) -> AppError {
+    AppError::new(AppErrorKind::ServiceUnavailable, SETUP, e.to_string())
+}
+
+async fn manage(install: bool, source: PathBuf) -> AppResult<()> {
+    tokio::task::spawn_blocking(move || service::manage(install, &source))
+        .await
+        .map_err(setup_error)?
+        .map_err(|e| {
+            if e.raw_os_error() == Some(1223) {
+                AppError::new(AppErrorKind::Cancelled, SETUP, "已取消 Windows 管理员授权")
+            } else {
+                setup_error(e)
+            }
+        })
+}
+
+async fn install_and_check(source: PathBuf) -> AppResult<()> {
+    manage(true, source).await?;
+    crate::cores::mihomo::service::check()
+        .await
+        .map_err(at_setup)?;
+    let state = preparation().await?;
+    if !matches!(state, Preparation::Ready) {
+        return Err(setup_error("安装后服务仍未就绪"));
+    }
+    Ok(())
+}
 
 impl AppCore {
-    /// Publishes the actual TUN state and records changes.
+    pub(super) fn tun_setup(&self) -> TunSetup {
+        TunSetup {
+            generation: self.generation,
+            tx: self.internal_tx.clone(),
+        }
+    }
+
     pub(super) fn update_tun_state(&mut self, active: bool) {
         if self.view.tun_active != active {
             self.record_operation(
@@ -21,7 +127,18 @@ impl AppCore {
     }
 
     pub(super) fn set_tun(&mut self, on: bool) {
-        if self.view.service_busy
+        if self.tun_busy() || on == self.view.tun_wanted {
+            return;
+        }
+        if on {
+            self.manage_service(true, true);
+        } else {
+            self.apply_tun(false);
+        }
+    }
+
+    fn tun_busy(&self) -> bool {
+        self.view.service_busy
             || matches!(
                 self.view.runtime,
                 RuntimeStatus::Starting
@@ -29,16 +146,9 @@ impl AppCore {
                     | RuntimeStatus::Reloading
                     | RuntimeStatus::Restarting
             )
-        {
-            return;
-        }
-        if on == self.view.tun_wanted {
-            return;
-        }
-        if on && !service::ready() {
-            self.manage_service(true, true);
-            return;
-        }
+    }
+
+    fn apply_tun(&mut self, on: bool) {
         if self.running.is_some() && !self.release_for_restart() {
             return;
         }
@@ -73,52 +183,41 @@ impl AppCore {
     }
 
     pub(super) fn manage_service(&mut self, install: bool, enable: bool) {
-        if self.view.service_busy
-            || self.view.tun_active
-            || matches!(
-                self.view.runtime,
-                RuntimeStatus::Starting
-                    | RuntimeStatus::Stopping
-                    | RuntimeStatus::Reloading
-                    | RuntimeStatus::Restarting
-            )
-        {
+        if self.tun_busy() || self.view.tun_active {
             return;
         }
         self.view.service_busy = true;
+        self.view_dirty = true;
+        self.view.error = None;
+        self.view.service_progress = Some(if enable {
+            "正在检查 TUN 辅助服务…"
+        } else {
+            "正在处理 TUN 辅助服务…"
+        });
         let generation = self.generation;
         let source = self.layout.bundled_core.clone();
+        let setup = self.tun_setup();
         self.spawn(async move {
-            let action = if install {
-                "安装 / 更新 TUN 辅助服务"
+            let result = if enable {
+                setup.ensure(&source).await
             } else {
-                "卸载 TUN 辅助服务"
-            };
-            let answer = rfd::AsyncMessageDialog::new()
-                .set_title(action)
-                .set_description(if enable {
-                    "首次使用 TUN 或服务需要更新，请安装 / 更新 TUN 辅助服务。接下来需要 Windows 管理员授权；取消后保持当前连接方式。"
+                let title = if install {
+                    "安装 / 更新 TUN 辅助服务"
                 } else {
-                    "此操作需要 Windows 管理员授权，主界面继续以普通用户运行。"
-                })
-                .set_buttons(rfd::MessageButtons::OkCancel)
-                .show()
-                .await;
-            let result = if matches!(answer, rfd::MessageDialogResult::Ok) {
-                tokio::task::spawn_blocking(move || service::manage(install, &source))
-                    .await
-                    .map_err(|e| AppError::internal("app.tun", e))
-                    .and_then(|r| {
-                        r.map_err(|e| {
-                            AppError::new(
-                                if e.raw_os_error() == Some(1223) { AppErrorKind::Cancelled }
-                                else { AppErrorKind::Internal },
-                                "app.tun", e.to_string(),
-                            )
-                        })
-                    })
-            } else {
-                Err(AppError::new(AppErrorKind::Cancelled, "app.tun", ""))
+                    "卸载 TUN 辅助服务"
+                };
+                let answer = rfd::AsyncMessageDialog::new()
+                    .set_title(title)
+                    .set_description("此操作需要 Windows 管理员授权，主界面继续以普通用户运行。")
+                    .set_buttons(rfd::MessageButtons::OkCancel)
+                    .show()
+                    .await;
+                if matches!(answer, rfd::MessageDialogResult::Ok) {
+                    let _guard = MAINTENANCE.lock().await;
+                    manage(install, source).await
+                } else {
+                    Err(AppError::new(AppErrorKind::Cancelled, SETUP, ""))
+                }
             };
             Internal::ServiceManaged {
                 generation,
@@ -134,25 +233,30 @@ impl AppCore {
         generation: u64,
         install: bool,
         enable: bool,
-        result: Result<(), AppError>,
+        result: AppResult<()>,
     ) {
         self.view.service_busy = false;
+        self.view_dirty = true;
+        self.view.service_progress = None;
         self.view.service_installed = service::installed();
+        if enable && generation != self.generation {
+            return;
+        }
+        let action = if install {
+            "安装 / 更新服务"
+        } else {
+            "卸载服务"
+        };
         match result {
+            Ok(()) if enable => self.apply_tun(true),
             Ok(()) => {
-                self.record_operation(
-                    if install {
-                        "安装 / 更新服务"
-                    } else {
-                        "卸载服务"
-                    },
-                    "TUN 辅助服务",
-                    "手动",
-                    "成功",
-                    "操作完成",
-                );
+                self.record_operation(action, "TUN 辅助服务", "手动", "成功", "操作完成");
                 if !install {
                     self.view.tun_wanted = false;
+                    self.settings.tun_enabled = false;
+                    if let Err(e) = self.save_settings_file() {
+                        tracing::warn!(error = %e, "save TUN preference failed");
+                    }
                     self.refresh_scripts_view();
                 }
                 self.view.notice = Some(info_notice(if install {
@@ -160,26 +264,16 @@ impl AppCore {
                 } else {
                     "TUN 辅助服务已卸载"
                 }));
-                if enable && generation == self.generation {
-                    // Force restart: tun_wanted was already true during install
-                    self.view.tun_wanted = false;
-                    self.set_tun(true);
-                }
             }
-            Err(e) if e.kind == AppErrorKind::Cancelled => {}
+            Err(e) if !enable && e.kind == AppErrorKind::Cancelled => {}
             Err(e) => {
-                self.record_operation(
-                    if install {
-                        "安装 / 更新服务"
-                    } else {
-                        "卸载服务"
-                    },
-                    "TUN 辅助服务",
-                    "手动",
-                    "失败",
-                    &e.user_message(),
-                );
-                self.view.notice = Some(error_notice(&e));
+                self.record_operation(action, "TUN 辅助服务", "手动", "未完成", &e.user_message());
+                let notice = error_notice(&e);
+                self.view.notice = Some(if enable {
+                    notice.with_retry(Retry::EnableTun)
+                } else {
+                    notice
+                });
             }
         }
     }

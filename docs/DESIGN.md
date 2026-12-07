@@ -744,21 +744,21 @@ TUN 在 Windows 上需要管理员权限，用来创建 wintun 网卡和写路�
 
 - MirageSvc 是一个可选安装的 Windows 服务（SYSTEM，手动启动类型），由独立 crate `mirage-svc` 生成。用户第一次开启 TUN 时，UI 提示需要安装服务，通过 UAC 提权调用 `mirage-svc.exe install`，完成安装和启动。卸载也通过同样的方式。
 - IPC 使用命名管道 `\\.\pipe\mirage-svc`。管道的 DACL 只允许 SYSTEM 和安装时记录的用户 SID 连接。服务端还要用 `GetNamedPipeClientProcessId` 获取客户端进程，校验它的映像路径是安装目录下的 `Mirage.exe`，同时校验 Authenticode 签名（在签名发布后启用）。
-- 防止本地提权：应用安装在用户可写目录，服务却以 SYSTEM 运行，所以服务绝不能执行或读取用户可写位置的文件。
+- 应用安装在用户可写目录。服务以客户端身份读取注册目录中的更新包，验证发布签名和各组件 SHA256，仅从受保护目录运行通过校验的副本。
   - 安装服务时（已提权），把 `mirage-svc.exe`、`mihomo.exe` 和 geodata 复制到 `%ProgramFiles%\Mirage\mirage-svc\`，该目录只有管理员可写。
   - 服务的工作目录是 `%ProgramData%\Mirage\tun-home\`，ACL 为 SYSTEM 和 Administrators 完全控制，安装用户只读。
 - 服务只接受固定的几条命令，没有执行任意命令的入口：
   - `StartCore { profile_id, config_yaml: String, ext_ctl_port: u16, secret, allow_lan: bool }`：配置内容通过管道传入，不传路径。服务收到后重新执行一遍 §9.3/§9.4 的策略检查，保持控制器和 DNS 环回监听，代理监听范围只取明确传入的 allow_lan；拒绝 file provider，并把 provider 路径限制在 tun-home 内。检查通过后写入 tun-home，执行 `-t` 校验，最后用 `%ProgramFiles%` 下、SHA256 校验通过的 `mihomo.exe` 启动内核。
-  - `StopCore`、`Status`、`Cleanup`。
+  - `StopCore`、`Status`、`Cleanup`，以及空闲服务接受的无参数 `UpdateService`。
 - M7 增加固定的 `ReloadCore { config_yaml }` 命令：重用当前会话的 profile_id、控制器、secret 和 allow_lan，重新执行策略与 `-t` 后写入服务目录，再从该受保护文件发起 REST 热重载；UI 不向 SYSTEM 内核传入用户目录路径。失败沿用应用已有的 last_good 回退流程。
-- IPC 协议版本为 3（StartCore 增加独立的 allow_lan 参数，已有服务需更新），长度前缀 JSON 帧限制为 32 MiB。Hello 同时核对协议版本与应用版本；不兼容时拒绝 StartCore/ReloadCore，保留 StopCore/Cleanup。profile_id 限制为不超过 64 字符的 ASCII 字母、数字和连字符。
+- IPC 协议版本为 3，长度前缀 JSON 帧限制为 32 MiB。Hello 保留旧字段并返回独立的 TUN 组件版本。客户端在连接前检查所需组件版本，服务按 IPC 协议版本判定 StartCore/ReloadCore 的兼容性。profile_id 限制为不超过 64 字符的 ASCII 字母、数字和连字符。
 - 服务采用单个所有者管道连接，拒绝远程管道客户端。UI 反向校验管道服务进程来自受保护安装目录；状态每秒轮询，15 秒没有请求或管道断开时停止所属内核。正在执行的配置校验有 60 秒上限，重载 REST 有 30 秒上限。停止服务不依赖新客户端连接来唤醒。
 - 服务以 SYSTEM 身份启动内核，并把它放入服务自己的 Job Object。UI 通过控制器 REST 接口管理内核，与直连模式一致。服务通过 `Status` 响应报告退出，应用转换为原有监督重启事件。
 - 节点选择记忆和测速等功能都由 UI 端通过 REST 接口完成，与内核是否在服务中运行无关。
-- 升级应用时，如果服务已安装，需要再次提权更新 `%ProgramFiles%` 下的副本。服务发现自己的版本与 UI 不一致时，拒绝 `StartCore` 并提示用户更新。
+- 旧安装首次迁移时通过 UAC 安装具备验签能力的服务。以后在 TUN 连接前按需升级，服务验证随包签名清单并切换受保护的组件。新服务通过握手后继续连接。更新失败在总览显示原因并允许重试，保留 TUN 偏好。
 - 开启 TUN = 停止直连模式的内核 → 合成带 TUN 覆盖的配置（§9.6）→ 校验 → 通过 ServiceLauncher 启动。关闭 TUN 走相反的流程。脚本或配置校验失败时保留 TUN 选择并显示原因。辅助服务不可用，或内核已响应但 TUN 网卡或路由未就绪时，本次连接回退到普通代理模式。
 - 服务启动时会清理残留的 TUN 内核。恢复记录包含 PID、创建时间和映像路径，在同一个进程句柄上核对后才终止，避免 PID 复用误杀。
-- 安装目录和数据目录通过 Windows Known Folder API 定位；复制前设置受保护 ACL，拒绝重解析点，复制后的官方内核再核对固定 SHA256。geodata 同时进入 tun-home，校验进程也放入 Job Object；普通安装用户仅获 SCM 启动与查询权限，安装、升级、卸载仍走 UAC。
+- 安装目录和数据目录通过 Windows Known Folder API 定位；复制前设置受保护 ACL，拒绝重解析点，复制后的官方内核再核对固定 SHA256。普通安装用户仅获 SCM 启动与查询权限。首次安装、旧服务迁移、手动维护和卸载通过 UAC 执行。
 - 系统代理由独立开关控制，切换 TUN 时保留当前系统代理偏好。
 - TUN 与 IPv6、UDP、DNS 劫持的组合，只有在 M7 实测通过后才能在 UI 上标记为“支持”。
 
@@ -1099,7 +1099,7 @@ fetch(带 EgressRoute) → decode（按下载封装）→ detect → 存 raw →
 - Slint：可选 GPLv3、免版税许可证（Royalty-free 2.0）或商业许可证。免版税许可证允许闭源桌面应用免费使用，但要求公开声明使用了 Slint，例如在“关于”页加入 `AboutSlint` 组件，或在下载页展示 Slint 徽章。不适用于嵌入式设备。具体条款以开工时 Slint 仓库 `LICENSES/` 中的原文为准。
 - 默认方案：采用 Royalty-free 2.0，在“关于”页放 `AboutSlint`。如果 Mirage 本身以 GPL 开源，也可以直接选 GPLv3。
 - 第三方依赖的许可证清单由 cargo-about 0.9.2 按 Cargo.lock 的 Windows x64 workspace 生成，随安装版和便携版附带；Slint 自定义许可证以固定 SHA256 的独立原文附带，Lucide、geodata、Inno Setup 也保留声明。当前未签名。
-- M8 入口是 `scripts/package.ps1`，安装器定义在 `packaging/Mirage.iss`，具体构建与分发规则见 [packaging.md](packaging.md)。同次构建产出安装版 EXE 和免安装 ZIP，两者使用相同的 `Mirage.exe`、`mirage-svc.exe`、官方内核、四份 geodata 和许可材料，但不注册服务；首次启用 TUN 再说明并 UAC。开启前核对服务用户 / 客户端路径、版本和 helper SHA256，不匹配即要求更新。
+- M8 入口是 `scripts/package.ps1`，安装器定义在 `packaging/Mirage.iss`，具体构建与分发规则见 [packaging.md](packaging.md)。安装版 EXE 和便携 ZIP 包含相同的客户端、服务、内核、geodata、签名清单和许可材料。首次启用 TUN 时通过 UAC 安装，后续连接校验归属和组件版本，按需应用随包更新。
 - 便携 ZIP 采用顶层 `Mirage/` 文件夹，附独立使用说明和文件哈希；数据继续使用 `%LOCALAPPDATA%\Mirage` 及 Windows 凭据管理器 / 当前用户 DPAPI，与同用户安装版共用。移动路径后开机启动需修复，TUN 服务可能需 UAC 更新归属；删除前关闭自启并按需卸载服务。
 - 升级前以 `Mirage.exe --quit` 正常退出并恢复 Mirage 设置的系统代理；卸载前以 `--prepare-uninstall` 清理属于本路径 / 用户的服务与自启项，服务操作取消或失败则中断卸载。卸载保留当前用户数据，安装流程不强制结束进程。
 
