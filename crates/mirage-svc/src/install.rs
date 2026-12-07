@@ -6,6 +6,7 @@
 //! directory into `%ProgramFiles%\Mirage\mirage-svc`, records the SHA256 taken
 //! here, locks both trees down, and only then creates the service.
 
+use anyhow::Context;
 use mirage_ipc::{
     atomic,
     binary::{EXPECTED_SHA256, hash_file},
@@ -52,13 +53,17 @@ pub fn install(client_exe: &Path, user_sid: &str, source_core: &Path) -> anyhow:
         anyhow::bail!("安装用户 SID 不合法");
     }
 
-    let install_dir = paths::install_dir()?;
-    secure_dir(install_dir.parent().unwrap(), user_sid)?;
-    let _lock = crate::update::mutation_lock()?;
-    secure_dir(&install_dir, user_sid)?;
-    secure_children(&install_dir, user_sid)?;
+    let _lock = installer_lock()?;
     let (previous, target) = crate::update::install_slots()?;
-    secure_dir(&target, user_sid)?;
+    let old = previous
+        .as_ref()
+        .map(|_| record::load())
+        .transpose()
+        .context("无法读取已注册服务的安装记录，未更改现有服务权限")?;
+    let previous_revision = record::revision().map(|revision| revision.to_string());
+    let original_sid = old.as_ref().map_or(user_sid, |r| r.user_sid.as_str());
+    secure_install_tree(original_sid)?;
+    secure_dir(&target, original_sid)?;
     stage_install(source_core, &target)?;
     let new = record::InstallRecord {
         client_exe: std::fs::canonicalize(client_exe)?
@@ -68,13 +73,17 @@ pub fn install(client_exe: &Path, user_sid: &str, source_core: &Path) -> anyhow:
         version: env!("CARGO_PKG_VERSION").into(),
         core_sha256: EXPECTED_SHA256.into(),
     };
-    let old = record::load().ok();
     stop_service()?;
     crate::update::reset_pending()?;
-    if let Err(error) = activate_install(&target, &new) {
-        if let (Some(previous), Some(old)) = (previous, old) {
-            stop_service()?;
-            restore_install(&previous, &old)?;
+    if let Err(error) = activate_install(&target, &new, original_sid) {
+        if let (Some(previous), Some(old)) = (previous.as_ref(), old.as_ref()) {
+            restore_install(
+                previous,
+                old,
+                previous_revision.as_deref().unwrap_or(""),
+                original_sid != user_sid,
+            )
+            .with_context(|| format!("激活服务失败：{error:#}；回滚也失败"))?;
         }
         return Err(error);
     }
@@ -83,7 +92,6 @@ pub fn install(client_exe: &Path, user_sid: &str, source_core: &Path) -> anyhow:
 }
 
 fn stage_install(source: &Path, target: &Path) -> anyhow::Result<()> {
-    use anyhow::Context;
     copy_verified(&std::env::current_exe()?, &target.join(EXE_NAME))?;
     for name in CORE_FILES {
         copy_verified(&source.join(name), &target.join(name))
@@ -103,45 +111,90 @@ fn stage_install(source: &Path, target: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn activate_install(target: &Path, new: &record::InstallRecord) -> anyhow::Result<()> {
+fn secure_install_tree(sid: &str) -> anyhow::Result<()> {
+    let root = paths::install_dir()?;
+    secure_dir(root.parent().unwrap(), sid)?;
+    secure_dir(&root, sid)?;
+    secure_children(&root, sid)
+}
+
+fn secure_data_tree(sid: &str) -> anyhow::Result<()> {
     let data = mirage_ipc::known_folder::service_data()?;
-    secure_dir(&data, &new.user_sid)?;
-    secure_children(&data, &new.user_sid)?;
+    secure_dir(&data, sid)?;
+    secure_children(&data, sid)?;
     let tun_home = paths::tun_home()?;
     for dir in [
         &tun_home,
         &tun_home.join("logs"),
         paths::log_file()?.parent().unwrap(),
     ] {
-        secure_dir(dir, &new.user_sid)?;
+        secure_dir(dir, sid)?;
     }
-    atomic::write(&tun_home.join("service-component"), b"")?;
-    record::save(new)?;
-    create_service(&target.join(EXE_NAME))?;
-    grant_start(&new.user_sid)?;
-    start_service()?;
-    crate::update::wait_ready(mirage_ipc::update::COMPONENT_VERSION)
+    Ok(())
 }
 
-fn restore_install(previous: &Path, old: &record::InstallRecord) -> anyhow::Result<()> {
+fn activate_install(
+    target: &Path,
+    new: &record::InstallRecord,
+    original_sid: &str,
+) -> anyhow::Result<()> {
+    let revision = mirage_ipc::update::COMPONENT_VERSION;
+    secure_data_tree(original_sid)?;
+    // A manual repair can reinstall the same revision. Keep the old stamp
+    // intact until the new service has staged all replacement geodata.
+    atomic::write(&paths::tun_home()?.join(crate::update::REFRESH_HOME), b"")?;
+    create_service(&target.join(EXE_NAME))?;
+    record::save(new)?;
+    grant_start(&new.user_sid)?;
+    start_service()?;
+    crate::update::wait_ready(revision)?;
+    if original_sid != new.user_sid {
+        secure_install_tree(&new.user_sid)?;
+        secure_data_tree(&new.user_sid)?;
+    }
+    Ok(())
+}
+
+fn restore_install(
+    previous: &Path,
+    old: &record::InstallRecord,
+    revision: &str,
+    rebind: bool,
+) -> anyhow::Result<()> {
+    let stopped = stop_service();
+    if rebind {
+        // Restore both sets of ACLs even if stopping the new service failed.
+        let data = secure_data_tree(&old.user_sid);
+        let install = secure_install_tree(&old.user_sid);
+        data.and(install)?;
+    }
     create_service(&previous.join(EXE_NAME))?;
     record::save(old)?;
     grant_start(&old.user_sid)?;
-    let home = paths::tun_home()?;
-    for name in &CORE_FILES[1..] {
-        copy_verified(&previous.join(name), &home.join(name))?;
-    }
-    atomic::write(&home.join("service-component"), b"")?;
+    record::restore_revision(revision)?;
+    stopped?;
+    crate::update::sync_home(previous, revision)?;
     start_service()
+}
+
+fn installer_lock() -> io::Result<std::fs::File> {
+    // Only an elevated installation or removal may bootstrap the lock's parent.
+    ensure_dir(paths::install_dir()?.parent().unwrap())?;
+    crate::update::mutation_lock()
 }
 
 /// Reject junctions/symlinks before elevated writes, including pre-existing children.
 fn secure_dir(path: &Path, sid: &str) -> anyhow::Result<()> {
+    ensure_dir(path)?;
+    acl::lock_tun_home(path, sid)?;
+    Ok(())
+}
+
+fn ensure_dir(path: &Path) -> io::Result<()> {
     for ancestor in path.ancestors() {
         reject_reparse(ancestor)?;
     }
     std::fs::create_dir_all(path)?;
-    acl::lock_tun_home(path, sid)?;
     Ok(())
 }
 fn secure_children(path: &Path, sid: &str) -> anyhow::Result<()> {
@@ -167,7 +220,15 @@ pub(crate) fn reject_reparse(path: &Path) -> io::Result<()> {
     }
 }
 pub fn uninstall() -> anyhow::Result<()> {
-    let _lock = crate::update::mutation_lock()?;
+    let root = paths::install_dir()?;
+    if !root.parent().unwrap().try_exists()?
+        && !paths::tun_home()?.try_exists()?
+        && !record::exists()?
+        && !crate::update::registered()?
+    {
+        return Ok(());
+    }
+    let _lock = installer_lock()?;
     stop_service()?;
     remove_service()?;
     if let Ok(dir) = paths::install_dir() {

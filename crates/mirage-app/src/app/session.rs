@@ -6,7 +6,10 @@ use crate::platform::windows::conflict::{self, Conflict};
 
 impl AppCore {
     pub(super) fn connect(&mut self, manual: bool) {
-        if self.view.service_busy {
+        if self.view.service_busy
+            || self.start_in_flight
+            || self.after_proxy_restore == super::supervise::AfterProxyRestore::Disconnect
+        {
             return;
         }
         if matches!(
@@ -50,6 +53,7 @@ impl AppCore {
         }
         self.connection_source = if manual { "手动" } else { "自动连接" };
         self.view.system_proxy_wanted = self.settings.system_proxy;
+        self.view.tun_wanted = self.settings.tun_enabled;
         self.start_after(None);
     }
 
@@ -87,6 +91,7 @@ impl AppCore {
     }
 
     pub(super) fn begin_start(&mut self) -> u64 {
+        self.start_in_flight = true;
         self.view.service_progress = None;
         self.reset_delay_tests();
         self.reset_connectivity();
@@ -107,8 +112,13 @@ impl AppCore {
         generation: u64,
         result: Result<runtime::Running, AppError>,
     ) {
+        if generation != self.generation {
+            self.stop_disconnected_core(result.ok());
+            return;
+        }
+        self.start_in_flight = false;
         match result {
-            Ok(running) if generation == self.generation => {
+            Ok(running) => {
                 if self.view.runtime == RuntimeStatus::Restarting {
                     tracing::info!(attempt = self.restart_attempts, "core restarted");
                     self.view.notice = Some(info_notice("内核已自动重启"));
@@ -144,12 +154,7 @@ impl AppCore {
                 // The controller address changed with the new process.
                 self.restart_live_streams();
             }
-            Ok(stale) => {
-                // A newer transaction superseded this start; discard its core.
-                let layout = self.layout.clone();
-                tokio::spawn(async move { runtime::stop(stale, &layout).await });
-            }
-            Err(e) if generation == self.generation => {
+            Err(e) => {
                 let name = self
                     .profiles
                     .selected()
@@ -208,7 +213,6 @@ impl AppCore {
                     self.release_sysproxy();
                 }
             }
-            Err(_) => {}
         }
         if generation == self.generation {
             self.commit_queued_revision();
@@ -248,7 +252,7 @@ impl AppCore {
         self.reset_delay_tests();
         self.reset_connectivity();
         let Some(running) = self.running.take() else {
-            self.view.runtime = if self.switch_in_flight {
+            self.view.runtime = if self.start_in_flight {
                 RuntimeStatus::Stopping
             } else {
                 RuntimeStatus::Stopped
@@ -258,11 +262,18 @@ impl AppCore {
         };
         self.view.runtime = RuntimeStatus::Stopping;
         self.refresh_scripts_view();
+        self.stop_disconnected_core(Some(running));
+    }
+
+    pub(super) fn stop_disconnected_core(&self, running: Option<runtime::Running>) {
         let layout = self.layout.clone();
         let generation = self.generation;
         self.spawn(async move {
-            runtime::stop(running, &layout).await;
-            Internal::Stopped(generation)
+            let stopped = match running {
+                Some(running) => runtime::stop(running, &layout).await,
+                None => true,
+            };
+            Internal::Stopped(generation, stopped)
         });
     }
 }

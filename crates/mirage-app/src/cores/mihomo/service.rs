@@ -3,7 +3,7 @@ use super::process::ExitInfo;
 use crate::{
     domain::error::{AppError, AppErrorKind, AppResult},
     platform::windows::service,
-    storage::atomic,
+    storage::journal,
 };
 use mirage_ipc::protocol::{self, ErrorKind, PIPE_NAME, PROTOCOL_VERSION, Request, Response};
 use std::{
@@ -53,7 +53,7 @@ impl ServiceProcess {
     ) -> AppResult<Self> {
         let (mut pipe, _) = connect(Purpose::Core).await?;
         // Only StartCore can create a TUN core; failed authentication cannot.
-        atomic::write(journal_path, br#"{}"#).map_err(|e| AppError::storage(STAGE, e))?;
+        journal::save_tun(journal_path, &profile)?;
         let response = exchange(
             &mut pipe,
             &Request::StartCore {

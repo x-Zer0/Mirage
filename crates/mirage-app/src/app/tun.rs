@@ -64,7 +64,8 @@ async fn preparation() -> AppResult<Preparation> {
         .map_err(setup_error)?
         .map_err(setup_error)?;
     match registered {
-        Preparation::Ready | Preparation::Update => crate::cores::mihomo::service::inspect()
+        Preparation::Ready => crate::cores::mihomo::service::inspect().await,
+        Preparation::Update => crate::cores::mihomo::service::inspect()
             .await
             .map_err(at_setup),
         _ => Ok(registered),
@@ -98,7 +99,7 @@ async fn install_and_check(source: PathBuf) -> AppResult<()> {
     crate::cores::mihomo::service::check()
         .await
         .map_err(at_setup)?;
-    let state = preparation().await?;
+    let state = preparation().await.map_err(at_setup)?;
     if !matches!(state, Preparation::Ready) {
         return Err(setup_error("安装后服务仍未就绪"));
     }

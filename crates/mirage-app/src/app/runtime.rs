@@ -122,13 +122,7 @@ pub async fn start_prepared(
     if req.tun {
         setup.ensure(&layout.bundled_core).await?;
     }
-    if !req.tun
-        && layout.recovery.join("tun.json").exists()
-        && crate::platform::windows::service::installed()
-    {
-        crate::cores::mihomo::service::cleanup().await?;
-        journal::remove(&layout.recovery.join("tun.json"));
-    }
+    super::recovery::cleanup_tun(layout).await?;
     ensure_port_free(req.mixed_port, req.allow_lan)?;
     let controller_addr = req.controller_addr;
     let run_config = layout.run_config();
@@ -446,7 +440,7 @@ async fn apply_composed(req: &ReloadRequest, composed: &Composed) -> AppResult<(
 }
 
 /// Closes connections, terminates the owned process and removes the run config.
-pub async fn stop(running: Running, layout: &Layout) {
+pub async fn stop(running: Running, layout: &Layout) -> bool {
     let close = running.controller.close_all_connections();
     if tokio::time::timeout(Duration::from_secs(2), close)
         .await
@@ -454,11 +448,13 @@ pub async fn stop(running: Running, layout: &Layout) {
     {
         tracing::debug!("close connections timed out");
     }
-    if running.process.terminate(STOP_GRACE).await {
+    let stopped = running.process.terminate(STOP_GRACE).await;
+    if stopped {
         journal::remove(&layout.recovery.join("tun.json"));
     }
     forget_exited(layout);
-    tracing::info!("core stopped");
+    tracing::info!(stopped, "core stop finished");
+    stopped
 }
 
 /// Cleanup after the core process is gone (stopped or crashed).

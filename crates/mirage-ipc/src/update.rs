@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Increment for changes to the privileged service, core, data or IPC contract.
-pub const COMPONENT_VERSION: u32 = 1;
+pub const COMPONENT_VERSION: u32 = 2;
 pub const PAYLOAD_FILES: [&str; 6] = [
     "mirage-svc.exe",
     "core/mihomo.exe",

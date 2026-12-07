@@ -50,29 +50,17 @@ pub struct Reload {
 }
 
 impl CoreShell {
-    pub fn clean_leftover(&self) {
-        let Ok(home) = paths::tun_home() else { return };
-        let recorded = std::fs::read(home.join("core.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice::<Journal>(&data).ok());
-        let _ = self.stop();
-        if let Some(j) = recorded
-            && let Ok(exe) = paths::core_exe()
-            && identity::same_path(&j.image, &exe.to_string_lossy())
-        {
-            // Identity is checked on the same process handle used to terminate.
-            let _ = identity::terminate_matching(j.pid, j.created, &j.image);
-        }
-        clear_files(&home);
-    }
-
     pub fn status(&self) -> ServiceStatus {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(code) = state.running.as_mut().and_then(|r| r.core.try_exit()) {
+        if let Some(code) = state
+            .running
+            .as_mut()
+            .and_then(|r| r.core.try_exit().ok().flatten())
+        {
             state.last_exit = Some(code);
             state.running = None;
             if let Ok(home) = paths::tun_home() {
-                clear_files(&home);
+                let _ = clear_files(&home);
             }
         }
         ServiceStatus {
@@ -85,15 +73,18 @@ impl CoreShell {
 
     pub fn stop(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut running) = state.running.take() {
-            running.core.stop(Duration::from_secs(3));
-            state.last_exit = running.core.try_exit();
+        let home = paths::tun_home().map_err(io_error)?;
+        if let Some(running) = state.running.as_mut() {
+            let code = running
+                .core
+                .stop(Duration::from_millis(2500))
+                .map_err(io_error)?;
             log::info(&format!("core stopped pid={}", running.core.pid));
+            state.running = None;
+            state.last_exit = Some(code);
+            return clear_files(&home).map_err(io_error);
         }
-        if let Ok(home) = paths::tun_home() {
-            clear_files(&home);
-        }
-        Ok(())
+        clean_leftover(&home)
     }
 
     pub fn start(
@@ -116,8 +107,9 @@ impl CoreShell {
             ));
         }
         let controller = SocketAddr::from(([127, 0, 0, 1], port));
-        let config = prepare(yaml, controller, secret, profile, allow_lan)?;
         let home = paths::tun_home().map_err(io_error)?;
+        clean_leftover(&home)?;
+        let config = prepare(yaml, controller, secret, profile, allow_lan)?;
         let core = process::spawn(CoreCommand {
             exe: paths::core_exe().map_err(io_error)?,
             home_dir: home.clone(),
@@ -128,14 +120,6 @@ impl CoreShell {
         })
         .map_err(io_error)?;
         let pid = core.pid;
-        let id = identity::identity(pid).ok_or_else(|| fail(ErrorKind::Io, "内核身份不可读"))?;
-        let journal = Journal {
-            pid,
-            created: id.created,
-            image: id.image,
-        };
-        let data = serde_json::to_vec(&journal).map_err(io_error)?;
-        atomic::write(&home.join("core.json"), &data).map_err(io_error)?;
         state.last_exit = None;
         state.running = Some(Running {
             core,
@@ -145,6 +129,11 @@ impl CoreShell {
             secret: secret.to_owned(),
             allow_lan,
         });
+        if let Err(error) = record_core(&home, pid) {
+            drop(state);
+            self.stop()?;
+            return Err(error);
+        }
         log::info(&format!("core started pid={pid}"));
         Ok(pid)
     }
@@ -236,10 +225,43 @@ pub async fn reload(prepared: Reload) -> Result<()> {
     Ok(())
 }
 
-fn clear_files(home: &Path) {
-    for file in ["core.json", "config.yaml", "check.yaml"] {
-        let _ = std::fs::remove_file(home.join(file));
+fn record_core(home: &Path, pid: u32) -> Result<()> {
+    let id = identity::identity(pid).ok_or_else(|| fail(ErrorKind::Io, "内核身份不可读"))?;
+    let journal = Journal {
+        pid,
+        created: id.created,
+        image: id.image,
+    };
+    let data = serde_json::to_vec(&journal).map_err(io_error)?;
+    atomic::write(&home.join("core.json"), &data).map_err(io_error)
+}
+
+fn clean_leftover(home: &Path) -> Result<()> {
+    match std::fs::read(home.join("core.json")) {
+        Ok(bytes) => {
+            let j: Journal = serde_json::from_slice(&bytes).map_err(io_error)?;
+            if j.pid == 0
+                || j.created == 0
+                || !crate::update::managed_core_image(&j.image).map_err(io_error)?
+            {
+                return Err(fail(ErrorKind::Io, "TUN 内核恢复记录的进程身份无效"));
+            }
+            identity::terminate_matching(j.pid, j.created, &j.image).map_err(io_error)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(e)),
     }
+    clear_files(home).map_err(io_error)
+}
+
+fn clear_files(home: &Path) -> std::io::Result<()> {
+    for file in ["config.yaml", "check.yaml", "core.json"] {
+        match std::fs::remove_file(home.join(file)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    Ok(())
 }
 fn now() -> u64 {
     SystemTime::now()

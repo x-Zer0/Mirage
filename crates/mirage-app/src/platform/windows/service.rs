@@ -29,7 +29,15 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 pub fn installed() -> bool {
-    with_service(SERVICE_QUERY_STATUS, |_| Ok(())).is_ok()
+    registered().unwrap_or(false)
+}
+
+pub fn registered() -> io::Result<bool> {
+    match with_service(SERVICE_QUERY_STATUS, |_| Ok(())) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(1060) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn start() -> io::Result<()> {
@@ -170,9 +178,8 @@ pub enum Preparation {
 
 /// Only the registered owner may initiate an unattended update.
 pub fn preparation() -> io::Result<Preparation> {
-    match with_service(SERVICE_QUERY_STATUS, |_| Ok(())) {
-        Err(e) if e.raw_os_error() == Some(1060) => return Ok(Preparation::Missing),
-        result => result?,
+    if !registered()? {
+        return Ok(Preparation::Missing);
     }
     if !matches_client()? {
         return Err(io::Error::other(

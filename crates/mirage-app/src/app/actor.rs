@@ -102,7 +102,8 @@ impl AppCore {
             generation: 0,
             profile_switch_request: 0,
             profile_switch: None,
-            switch_in_flight: false,
+            start_in_flight: false,
+            queued_profile_removals: Default::default(),
             delay_tests: Default::default(),
             connectivity_request: 0,
             connectivity_task: None,
@@ -195,6 +196,7 @@ impl AppCore {
                     self.prune_operation_logs();
                 },
             }
+            self.resume_profile_removals();
             self.resume_script_refresh();
             self.sync_live_streams();
             self.publish();
@@ -232,7 +234,6 @@ impl AppCore {
                 self.view.runtime,
                 super::state::RuntimeStatus::Starting | super::state::RuntimeStatus::Restarting
             );
-        self.settings.tun_enabled = self.view.tun_wanted;
         if let Err(e) = self.save_settings_file() {
             tracing::warn!(error = %e, "save session state failed");
         }

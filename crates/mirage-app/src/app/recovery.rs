@@ -2,7 +2,7 @@
 //! app core exist, so it never depends on a window-close callback having run.
 
 use super::sysproxy::{self, Restore};
-use crate::domain::error::AppResult;
+use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::platform::windows::process;
 use crate::storage::journal;
 use crate::storage::layout::Layout;
@@ -67,36 +67,40 @@ pub fn clean_check_dir(layout: &Layout) {
 }
 
 fn recover_tun(layout: &Layout) -> Option<String> {
-    let path = layout.recovery.join("tun.json");
-    if !path.exists() {
-        return None;
-    }
-    if !crate::platform::windows::service::installed() {
-        journal::remove(&path);
+    if matches!(journal::tun_path(layout).try_exists(), Ok(false)) {
         return None;
     }
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| e.to_string())
-        .and_then(|rt| {
-            rt.block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    crate::cores::mihomo::service::cleanup(),
-                )
-                .await
-                .map_err(|_| "TUN 恢复超时".to_owned())?
-                .map_err(|e| e.user_message())
-            })
-        });
+        .map_err(|e| AppError::internal("app.recovery", e))
+        .and_then(|rt| rt.block_on(cleanup_tun(layout)));
     match result {
-        Ok(()) => {
-            journal::remove(&path);
-            Some("已清理上次遗留的 TUN 内核".into())
-        }
-        Err(e) => Some(format!("TUN 恢复未完成，已保留恢复记录：{e}")),
+        Ok(()) => Some("已清理上次遗留的 TUN 恢复记录".into()),
+        Err(e) => Some(format!(
+            "TUN 恢复未完成，已保留恢复记录：{}",
+            e.user_message()
+        )),
     }
+}
+
+pub(super) async fn cleanup_tun(layout: &Layout) -> AppResult<()> {
+    const STAGE: &str = "app.recovery.tun";
+    let path = journal::tun_path(layout);
+    if !path.try_exists().map_err(|e| AppError::storage(STAGE, e))? {
+        return Ok(());
+    }
+    if crate::platform::windows::service::registered()
+        .map_err(|e| AppError::new(AppErrorKind::ServiceUnavailable, STAGE, e.to_string()))?
+    {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::cores::mihomo::service::cleanup(),
+        )
+        .await
+        .map_err(|_| AppError::new(AppErrorKind::Timeout, STAGE, "TUN 恢复超时"))??;
+    }
+    journal::remove_checked(&path)
 }
 
 /// Installer path after the UI has exited, also handles a previous crash.

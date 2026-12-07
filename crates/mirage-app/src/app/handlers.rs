@@ -127,25 +127,25 @@ impl AppCore {
             Internal::ProfileSwitchRestored(generation, result) => {
                 self.on_profile_switch_restored(generation, *result)
             }
-            Internal::ProfileSwitchStopped => {
-                self.switch_in_flight = false;
-                if self.view.runtime == RuntimeStatus::Stopping {
-                    self.view.runtime = RuntimeStatus::Stopped;
-                    self.view_dirty = true;
-                    self.record_operation("断开连接", "", "系统", "成功", "代理内核已停止");
-                }
-            }
             Internal::CoreExited { generation, detail } => self.on_core_exited(generation, detail),
             Internal::Groups(generation, epoch, result) => {
                 self.on_groups(generation, epoch, result)
             }
-            Internal::Stopped(generation) => {
+            Internal::Stopped(generation, stopped) => {
                 if generation == self.generation && self.view.runtime == RuntimeStatus::Stopping {
+                    self.start_in_flight = false;
                     self.view.runtime = RuntimeStatus::Stopped;
                     self.view_dirty = true;
-                    self.record_operation("断开连接", "", "系统", "成功", "代理内核已停止");
+                    if stopped {
+                        self.record_operation("断开连接", "", "系统", "成功", "代理内核已停止");
+                    } else {
+                        let reason = "未能确认 TUN 内核已停止，已保留配置和恢复记录";
+                        self.record_operation("断开连接", "", "系统", "未完成", reason);
+                        self.view.notice = Some(super::state::Notice::error(reason.into()));
+                    }
                 }
             }
+            Internal::RemovalCleanup(result) => self.on_removal_cleanup(result),
             Internal::NodeDelay(generation, batch, event) => {
                 self.on_node_delay(generation, batch, event);
             }

@@ -9,7 +9,8 @@ param(
     [string]$CargoAbout,
     [switch]$SkipBuild,
     [switch]$StageOnly,
-    [string]$SigningKeyFile
+    [string]$SigningKeyFile,
+    [switch]$RequireReleaseKey
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
@@ -68,17 +69,43 @@ function Write-PayloadHashes([string]$Stage) {
     $lines | Set-Content -LiteralPath (Join-Path $Stage 'payload-sha256.txt') -Encoding utf8
 }
 
+function Initialize-LocalSigningKey([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { return }
+    $folder = [IO.Path]::GetDirectoryName($Path)
+    [IO.Directory]::CreateDirectory($folder) | Out-Null
+    $temporary = Join-Path $folder ([IO.Path]::GetRandomFileName())
+    $key = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    $der = $null
+    try {
+        $der = $key.ExportPkcs8PrivateKey()
+        $protected = [Security.Cryptography.ProtectedData]::Protect(
+            $der, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        [IO.File]::WriteAllBytes($temporary, $protected)
+        # Publish once. Concurrent builds must both load the winning key.
+        try { [IO.File]::Move($temporary, $Path) }
+        catch [IO.IOException] { if (-not [IO.File]::Exists($Path)) { throw } }
+    } finally {
+        $key.Dispose()
+        if ($der) { [Array]::Clear($der, 0, $der.Length) }
+        [IO.File]::Delete($temporary)
+    }
+}
+
+function Resolve-FileSigner([string]$Directory, [bool]$RequireReleaseKey) {
+    $releaseKey = Join-Path $Directory 'tun-signing-key.dpapi'
+    if (Test-Path -LiteralPath $releaseKey) {
+        return @{ Path = $releaseKey; Local = $false }
+    }
+    if ($RequireReleaseKey) {
+        throw "Release signing key missing: $releaseKey. Supply -SigningKeyFile or MIRAGE_TUN_SIGNING_KEY."
+    }
+    $localKey = Join-Path $Directory 'tun-local-signing-key.dpapi'
+    Initialize-LocalSigningKey $localKey
+    return @{ Path = $localKey; Local = $true }
+}
+
 function Open-UpdateSigningKey([string]$Encoded, [string]$KeyFile) {
-    if ($KeyFile -or -not $Encoded) {
-        if (-not $KeyFile) {
-            if ($env:GITHUB_ACTIONS -eq 'true') {
-                throw 'Set MIRAGE_TUN_SIGNING_KEY in the GitHub release environment. See docs/packaging.md.'
-            }
-            $KeyFile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Mirage-Release/tun-signing-key.dpapi'
-        }
-        if (-not (Test-Path -LiteralPath $KeyFile -PathType Leaf)) {
-            throw "TUN signing key not found at $KeyFile. Specify -SigningKeyFile or set MIRAGE_TUN_SIGNING_KEY."
-        }
+    if ($KeyFile) {
         try {
             $der = [Security.Cryptography.ProtectedData]::Unprotect(
                 [IO.File]::ReadAllBytes($KeyFile), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
@@ -176,6 +203,19 @@ $previousPublicKey = $env:MIRAGE_TUN_PUBLIC_KEY
 try {
     # Child build processes only need the public verification key.
     $env:MIRAGE_TUN_SIGNING_KEY = $null
+    $output = Join-Path $Root 'dist'
+    if (-not $SigningKeyFile -and -not $encodedKey) {
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            throw 'Set MIRAGE_TUN_SIGNING_KEY in the GitHub release environment. See docs/packaging.md.'
+        }
+        $directory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Mirage-Release'
+        $fileSigner = Resolve-FileSigner $directory $RequireReleaseKey.IsPresent
+        $SigningKeyFile = $fileSigner.Path
+        if ($fileSigner.Local) {
+            $output = Join-Path $output 'local'
+            Write-Warning "Using local TUN signing key ($SigningKeyFile). Local distribution directory: $output"
+        }
+    }
     $signer = Open-UpdateSigningKey $encodedKey $SigningKeyFile
     $metadata = cargo metadata --locked --offline --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
@@ -205,7 +245,6 @@ try {
     $stage = Join-Path $Root ("target/package/$version-" + [Guid]::NewGuid().ToString('N'))
     Initialize-Payload $stage $release $CargoAbout $signer
     if ($StageOnly) { Write-Host "Staged: $stage"; return }
-    $output = Join-Path $Root 'dist'
     New-Item -ItemType Directory -Force -Path $output | Out-Null
     Invoke-Checked $Iscc @("/DAppVersion=$version", "/DStageDir=$stage", "/DOutputDir=$output", 'packaging/Mirage.iss')
     $setup = Join-Path $output "Mirage-$version-windows-x64-setup.exe"

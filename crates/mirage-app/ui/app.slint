@@ -819,7 +819,7 @@ export component MainWindow inherits Window {
             wrap: word-wrap;
         }
         if root.delete-target.selected && root.running: Text {
-            text: "该配置正在使用，删除后将断开当前连接。";
+            text: "该配置正在使用，将先断开连接，再删除配置。";
             color: Theme.danger;
             wrap: word-wrap;
         }

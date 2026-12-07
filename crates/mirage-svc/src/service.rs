@@ -62,14 +62,16 @@ fn run() -> anyhow::Result<()> {
     log::init(paths::log_file()?);
     crate::update::prepare_home()?;
     let shell = Arc::new(CoreShell::default());
-    shell.clean_leftover();
+    if let Err((_, detail)) = shell.stop() {
+        log::warn(&format!("startup cleanup pending: {detail}"));
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     let result = runtime.block_on(pipe::serve(shell.clone()));
-    let _ = shell.stop();
-    result
+    let stopped = shell.stop().map_err(|(_, detail)| anyhow::anyhow!(detail));
+    result.and(stopped)
 }
 
 pub(crate) fn ready() {

@@ -6,10 +6,11 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::core::PWSTR;
 
@@ -21,38 +22,16 @@ pub struct ProcessIdentity {
 
 pub fn identity(pid: u32) -> Option<ProcessIdentity> {
     let handle = Handle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION.0).ok()?;
-    let _ = &handle;
+    process_identity(&handle).ok()
+}
+
+fn process_identity(handle: &Handle) -> io::Result<ProcessIdentity> {
     let mut created = FILETIME::default();
     let (mut exit, mut kernel, mut user) = Default::default();
-    let mut buf = vec![0u16; 1024];
+    let mut buf = vec![0u16; 32768];
     let mut len = buf.len() as u32;
     // SAFETY: valid process handle; output pointers reference live locals and
     // `len` matches the buffer capacity.
-    unsafe {
-        GetProcessTimes(handle.0, &mut created, &mut exit, &mut kernel, &mut user).ok()?;
-        QueryFullProcessImageNameW(
-            handle.0,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .ok()?;
-    }
-    Some(ProcessIdentity {
-        image: String::from_utf16_lossy(&buf[..len as usize]),
-        created: (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
-    })
-}
-
-pub fn terminate_matching(pid: u32, expected_created: u64, expected_image: &str) -> io::Result<()> {
-    let handle = Handle::open(
-        pid,
-        PROCESS_TERMINATE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0,
-    )?;
-    let (mut created, mut exit, mut kernel, mut user) = Default::default();
-    let mut buf = vec![0u16; 32768];
-    let mut len = buf.len() as u32;
-    // SAFETY: one owned handle for identity verification and termination.
     unsafe {
         GetProcessTimes(handle.0, &mut created, &mut exit, &mut kernel, &mut user)
             .map_err(io::Error::other)?;
@@ -63,17 +42,37 @@ pub fn terminate_matching(pid: u32, expected_created: u64, expected_image: &str)
             &mut len,
         )
         .map_err(io::Error::other)?;
-        let time = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-        if time == expected_created
-            && same_path(
-                &String::from_utf16_lossy(&buf[..len as usize]),
-                expected_image,
-            )
-        {
-            TerminateProcess(handle.0, 1).map_err(io::Error::other)?;
-        }
     }
-    Ok(())
+    Ok(ProcessIdentity {
+        image: String::from_utf16_lossy(&buf[..len as usize]),
+        created: (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+    })
+}
+
+pub fn terminate_matching(pid: u32, expected_created: u64, expected_image: &str) -> io::Result<()> {
+    let access = PROCESS_QUERY_LIMITED_INFORMATION.0 | PROCESS_SYNCHRONIZE.0;
+    let handle = match Handle::open(pid, access) {
+        Err(e) if e.raw_os_error() == Some(87) && pid != 0 => return Ok(()),
+        result => result?,
+    };
+    if handle.exited(0)? {
+        return Ok(());
+    }
+    let identity = process_identity(&handle)?;
+    if identity.created != expected_created || !same_path(&identity.image, expected_image) {
+        return Ok(());
+    }
+    // The query handle pins this process object and PID until after the wait.
+    let killer = Handle::open(pid, PROCESS_TERMINATE.0);
+    let kill = killer.and_then(|h| unsafe { TerminateProcess(h.0, 1) }.map_err(io::Error::other));
+    if handle.exited(if kill.is_ok() { 2500 } else { 0 })? {
+        return Ok(());
+    }
+    kill?;
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "尚未确认遗留 TUN 内核退出",
+    ))
 }
 /// Path comparison used by the pipe: `\\?\` and case are both ignored.
 pub fn same_path(a: &str, b: &str) -> bool {
@@ -93,7 +92,16 @@ impl Handle {
         // SAFETY: plain OpenProcess; the handle is closed by Drop.
         unsafe { OpenProcess(PROCESS_ACCESS_RIGHTS(access), false, pid) }
             .map(Self)
-            .map_err(io::Error::other)
+            .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))
+    }
+
+    fn exited(&self, timeout_ms: u32) -> io::Result<bool> {
+        // SAFETY: the owned process handle was opened with synchronization access.
+        match unsafe { WaitForSingleObject(self.0, timeout_ms) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
     }
 }
 

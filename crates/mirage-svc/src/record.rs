@@ -9,8 +9,9 @@ use std::os::windows::ffi::OsStrExt;
 
 use windows::Win32::Foundation::WIN32_ERROR;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
-    RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW,
+    RegSetValueExW,
 };
 use windows::core::PCWSTR;
 
@@ -38,6 +39,27 @@ pub fn load() -> std::io::Result<InstallRecord> {
     })
 }
 
+pub fn exists() -> std::io::Result<bool> {
+    let mut key = HKEY::default();
+    // SAFETY: on success RegOpenKeyExW initializes this owned handle.
+    unsafe {
+        match check(RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide(KEY).as_ptr()),
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )) {
+            Ok(()) => {
+                let _ = RegCloseKey(key);
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 pub fn save(record: &InstallRecord) -> std::io::Result<()> {
     write_string(VALUE_CLIENT, &record.client_exe)?;
     write_string(VALUE_USER, &record.user_sid)?;
@@ -56,6 +78,24 @@ pub fn publish_version() -> std::io::Result<()> {
 
 pub fn revision() -> Option<u32> {
     read_string("ComponentRevision").ok()?.parse().ok()
+}
+
+pub fn restore_revision(revision: &str) -> std::io::Result<()> {
+    if !revision.is_empty() {
+        return write_string("ComponentRevision", revision);
+    }
+    // SAFETY: the key and value names are valid for the duration of this call.
+    let status = unsafe {
+        RegDeleteKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide(KEY).as_ptr()),
+            PCWSTR(wide("ComponentRevision").as_ptr()),
+        )
+    };
+    match check(status) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 pub fn update_error(message: &str) -> std::io::Result<()> {

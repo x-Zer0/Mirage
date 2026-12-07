@@ -22,6 +22,8 @@ use windows::Win32::{
 
 mod scm;
 
+pub(crate) const REFRESH_HOME: &str = "refresh-service-geodata";
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Slot {
     Initial,
@@ -66,6 +68,19 @@ pub(crate) fn install_slots() -> anyhow::Result<(Option<PathBuf>, PathBuf)> {
     Ok((current.map(Slot::dir).transpose()?, target))
 }
 
+pub(crate) fn registered() -> anyhow::Result<bool> {
+    Ok(scm::image()?.is_some())
+}
+
+pub(crate) fn managed_core_image(image: &str) -> io::Result<bool> {
+    for slot in [Slot::Initial, Slot::A, Slot::B] {
+        if identity::same_path(image, &slot.dir()?.join("mihomo.exe").to_string_lossy()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Serialize, Deserialize)]
 struct Pending {
     previous: Slot,
@@ -78,15 +93,14 @@ fn pending_path() -> io::Result<PathBuf> {
 }
 
 pub(crate) fn reset_pending() -> io::Result<()> {
-    match fs::remove_file(pending_path()?) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
+    remove_if_present(&pending_path()?)
 }
 
 pub(crate) fn mutation_lock() -> io::Result<File> {
     let lock = paths::install_dir()?.with_file_name("mirage-svc.lock");
-    install::reject_reparse(&lock)?;
+    for path in lock.ancestors() {
+        install::reject_reparse(path)?;
+    }
     OpenOptions::new()
         .write(true)
         .create(true)
@@ -273,16 +287,67 @@ pub(crate) fn wait_ready(revision: u32) -> anyhow::Result<()> {
 /// A valid SCM target always has a complete set of geodata. Repeating the
 /// copy after power loss or rollback is safe, and an unchanged start is cheap.
 pub(crate) fn prepare_home() -> anyhow::Result<()> {
-    let src = Slot::running()?.dir()?;
-    let home = paths::tun_home()?;
-    let stamp = home.join("service-component");
     let revision = COMPONENT_VERSION.to_string();
-    if fs::read_to_string(&stamp).ok().as_deref() != Some(&revision) {
-        atomic::write(&stamp, b"")?;
-        for name in &install::CORE_FILES[1..] {
-            install::copy_verified(&src.join(name), &home.join(name))?;
-        }
-        atomic::write(&stamp, revision.as_bytes())?;
+    let home = paths::tun_home()?;
+    if home.join(REFRESH_HOME).try_exists()?
+        || fs::read_to_string(home.join("service-component"))
+            .ok()
+            .as_deref()
+            != Some(&revision)
+    {
+        sync_home(&Slot::running()?.dir()?, &revision)?;
     }
     Ok(())
+}
+
+pub(crate) fn sync_home(src: &Path, revision: &str) -> anyhow::Result<()> {
+    let home = paths::tun_home()?;
+    let stamp = home.join("service-component");
+    let mut staged = Vec::new();
+    let result = (|| -> anyhow::Result<()> {
+        // A machine restart may have interrupted staging before the stamp changed.
+        for name in &install::CORE_FILES[1..] {
+            remove_if_present(&home.join(format!("{name}.update")))?;
+        }
+        for name in &install::CORE_FILES[1..] {
+            let source = src.join(name);
+            let dest = home.join(name);
+            install::reject_reparse(&dest)?;
+            let hash = mirage_ipc::binary::hash_file(&source)?;
+            match mirage_ipc::binary::hash_file(&dest) {
+                Ok(existing) if existing == hash => continue,
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            let temp = home.join(format!("{name}.update"));
+            install::reject_reparse(&temp)?;
+            staged.push((temp.clone(), dest));
+            let mut out = File::create(&temp)?;
+            io::copy(&mut File::open(source)?, &mut out)?;
+            out.sync_all()?;
+        }
+        // Until every copy fits, the previous files and stamp remain usable by
+        // older services. A power loss during the renames leaves an empty stamp.
+        if !staged.is_empty() {
+            atomic::write(&stamp, b"")?;
+            for (temp, dest) in &staged {
+                atomic::replace(temp, dest)?;
+            }
+        }
+        if fs::read_to_string(&stamp).ok().as_deref() != Some(revision) {
+            atomic::write(&stamp, revision.as_bytes())?;
+        }
+        Ok(remove_if_present(&home.join(REFRESH_HOME))?)
+    })();
+    for (temp, _) in staged {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }

@@ -138,17 +138,78 @@ impl AppCore {
     }
 
     pub(super) fn remove_profile(&mut self, id: &str) {
-        if self.view.login_busy {
+        if !self.view.login_busy && self.profiles.get(id).is_some() {
+            self.queued_profile_removals.insert(id.to_owned());
+        }
+    }
+
+    pub(super) fn resume_profile_removals(&mut self) {
+        use super::state::RuntimeStatus;
+        if self.queued_profile_removals.is_empty() || self.view.login_busy {
             return;
         }
+        let selected_queued = self
+            .profiles
+            .selected_id()
+            .is_some_and(|id| self.queued_profile_removals.contains(id));
+        let active_queued = self
+            .running
+            .as_ref()
+            .is_some_and(|r| self.queued_profile_removals.contains(&r.profile_id));
+        if active_queued
+            || (selected_queued
+                && matches!(
+                    self.view.runtime,
+                    RuntimeStatus::Starting | RuntimeStatus::Restarting
+                ))
+        {
+            if self.after_proxy_restore != super::supervise::AfterProxyRestore::Disconnect {
+                self.disconnect();
+            }
+            return;
+        }
+        if self.start_in_flight
+            || self.view.runtime == RuntimeStatus::Stopping
+            || self.after_proxy_restore == super::supervise::AfterProxyRestore::Disconnect
+        {
+            return;
+        }
+        if self.running.is_none()
+            && self
+                .queued_profile_removals
+                .iter()
+                .any(|id| crate::storage::journal::tun_may_own(&self.layout, id))
+        {
+            self.view.runtime = RuntimeStatus::Stopping;
+            self.view_dirty = true;
+            let layout = self.layout.clone();
+            self.spawn(async move {
+                Internal::RemovalCleanup(super::recovery::cleanup_tun(&layout).await)
+            });
+            return;
+        }
+        for id in std::mem::take(&mut self.queued_profile_removals) {
+            self.commit_profile_removal(&id);
+        }
+    }
+
+    pub(super) fn on_removal_cleanup(&mut self, result: AppResult<()>) {
+        self.view.runtime = super::state::RuntimeStatus::Stopped;
+        self.view_dirty = true;
+        if let Err(e) = result {
+            self.queued_profile_removals
+                .retain(|id| !crate::storage::journal::tun_may_own(&self.layout, id));
+            self.record_operation("删除配置", "", "手动", "未完成", &e.user_message());
+            self.view.notice = Some(error_notice(
+                &e.append("；未能确认 TUN 清理完成，已保留配置"),
+            ));
+        }
+    }
+
+    fn commit_profile_removal(&mut self, id: &str) {
         let Some(profile) = self.profiles.get(id).cloned() else {
             return;
         };
-        let starting_selected = self.profiles.selected_id() == Some(&profile.id)
-            && matches!(
-                self.view.runtime,
-                super::state::RuntimeStatus::Starting | super::state::RuntimeStatus::Restarting
-            );
         if let Err(e) = self.profiles.commit_removal(&self.layout, id) {
             self.record_operation("删除配置", &profile.name, "手动", "失败", &e.user_message());
             self.view.notice = Some(error_notice(&e));
@@ -156,9 +217,6 @@ impl AppCore {
         }
         self.script_checks.remove(id);
         self.rejected_revisions.remove(id);
-        if starting_selected || self.running.as_ref().is_some_and(|r| r.profile_id == id) {
-            self.disconnect();
-        }
         self.finish_update_log(id, "失败", "配置已删除，更新已取消");
         if self
             .queued_reload

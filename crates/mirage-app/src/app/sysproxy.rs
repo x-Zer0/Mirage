@@ -6,7 +6,7 @@ use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::platform::windows::sysproxy::{self, FLAG_DIRECT, FLAG_PROXY, ProxySettings};
 use crate::storage::journal::{self, SysProxyJournal, SysProxyState};
 use crate::storage::layout::Layout;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 const STAGE: &str = "app.sysproxy";
@@ -107,7 +107,11 @@ pub fn restore_from_port(layout: &Layout, known_port: Option<u16>) -> AppResult<
         }
         Err(error) => {
             let current = read_settings()?;
-            if current.proxy_enabled() && known_port.is_none_or(|port| has_endpoint(&current, port))
+            if current.proxy_enabled()
+                && known_port.map_or_else(
+                    || !all_servers_remote(&current),
+                    |p| has_endpoint(&current, p),
+                )
             {
                 return Err(error.append("；请在 Windows 中关闭或更改系统代理后重试"));
             }
@@ -200,7 +204,9 @@ fn restore_target(journal: &SysProxyJournal, current: &ProxySettings, port: u16)
         remove_or_replace_endpoints(&mut target, port, None);
     }
     // Respect a user who disabled manual proxying or redirected individual protocols.
-    if servers(current).any(|(_, address)| local_port(address) != Some(port)) {
+    if servers(current)
+        .any(|(protocol, address)| !protocol.is_empty() || local_port(address) != Some(port))
+    {
         target.server.clone_from(&current.server);
         target.flags = (target.flags & !FLAG_PROXY) | (current.flags & FLAG_PROXY);
         remove_or_replace_endpoints(&mut target, port, Some(&journal.original));
@@ -228,13 +234,42 @@ fn servers(settings: &ProxySettings) -> impl Iterator<Item = (&str, &str)> {
         .map(|part| part.split_once('=').unwrap_or(("", part)))
 }
 
-fn local_port(address: &str) -> Option<u16> {
-    let url = if address.contains("://") {
+fn proxy_url(address: &str) -> Option<reqwest::Url> {
+    if address.contains("://") {
         reqwest::Url::parse(address)
     } else {
         reqwest::Url::parse(&format!("http://{address}"))
     }
-    .ok()?;
+    .ok()
+}
+
+// An unreadable journal cannot identify a port. Only release a manual proxy
+// when every entry is recognizably non-loopback.
+fn all_servers_remote(settings: &ProxySettings) -> bool {
+    let mut entries = servers(settings).peekable();
+    entries.peek().is_some()
+        && entries.all(|(_, address)| {
+            let Some(url) = proxy_url(address) else {
+                return false;
+            };
+            let Some(host) = url.host_str() else {
+                return false;
+            };
+            let host = host.trim_end_matches('.');
+            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+                let ip = ip.to_canonical();
+                return !ip.is_loopback() && !ip.is_unspecified();
+            }
+            !host.is_empty()
+                && !host
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|label| label.eq_ignore_ascii_case("localhost"))
+        })
+}
+
+fn local_port(address: &str) -> Option<u16> {
+    let url = proxy_url(address)?;
     let host = url.host_str()?.trim_end_matches('.');
     let mapped = host
         .trim_matches(['[', ']'])

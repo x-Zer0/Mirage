@@ -81,6 +81,7 @@ Mirage 使用官方 **Mihomo** 内核，支持 **Windows 10 1809+ / Windows 11 x
 ### 更新与卸载
 
 - **更新**：先从托盘正常退出。安装版运行新版安装器，便携版将完整新版解压到原目录。下次连接 TUN 时，Mirage 会验证随包更新，按需升级辅助服务并继续连接。
+- **升级到 0.3.0 后的附加规则和 Hosts**：旧版中已停用的内容会保留，并继续停用。要启用它，进入「规则」页，核对对应标签中的内容后点击「保存并应用」。要移除全部附加规则或 Hosts 映射，清空对应标签后保存。两项分别保存，订阅自带的规则和映射继续有效。
 - **卸载安装版**：从 Windows 应用列表卸载；如需移除 TUN 服务，按提示授权。默认保留用户数据。
 - **移除便携版**：在设置中关闭开机启动、关闭 TUN 并卸载已安装的辅助服务，再从托盘退出并删除程序目录。仅删除文件夹不会清理服务或用户数据。
 
@@ -135,7 +136,7 @@ docs/              设计、开发说明与验收记录
 pwsh -File scripts/package.ps1
 ```
 
-一次生成 `dist/` 下的安装版、便携 ZIP 及 SHA256 校验文件。工具配置和分发说明见 [打包文档](docs/packaging.md)；第三方许可见 [THIRD-PARTY-NOTICES](packaging/THIRD-PARTY-NOTICES.txt)。
+首次本地打包且未配置发布密钥时，脚本会生成当前 Windows 用户专用的签名密钥，安装版、便携 ZIP 和 SHA256 校验文件输出到 `dist/local/`。制作正式包时使用 `pwsh -File scripts/package.ps1 -RequireReleaseKey`，产物输出到 `dist/`。工具配置、发布密钥和第三方许可见[打包文档](docs/packaging.md)及[许可声明](packaging/THIRD-PARTY-NOTICES.txt)。
 
 GitHub Actions 的检查、手动打包与标签自动发布流程见 [构建与发布说明](docs/github-actions.md)。
 

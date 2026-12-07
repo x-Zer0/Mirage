@@ -109,6 +109,7 @@ impl AppCore {
 
     pub(super) fn resume_profile_switch(&mut self) {
         if self.view.service_busy
+            || !self.queued_profile_removals.is_empty()
             || matches!(
                 self.view.runtime,
                 RuntimeStatus::Starting
@@ -155,7 +156,6 @@ impl AppCore {
         let layout = self.layout.clone();
         self.view.groups.clear();
         self.connection_source = "切换配置";
-        self.switch_in_flight = true;
         let generation = self.begin_start();
         let setup = self.tun_setup();
         self.spawn(async move {
@@ -182,7 +182,7 @@ impl AppCore {
             previous,
         } = started;
         if generation != self.generation {
-            self.stop_cancelled_switch(result.ok());
+            self.stop_disconnected_core(result.ok());
             return;
         }
         let (target, failure) = match result {
@@ -193,7 +193,6 @@ impl AppCore {
         if let Some(error) = failure.as_ref().filter(|e| super::tun::setup_failed(e))
             && previous.as_ref().is_none_or(|p| p.tun)
         {
-            self.switch_in_flight = false;
             self.on_started(generation, Err(error.clone()));
             if token == self.profile_switch_request
                 && let Some(notice) = &mut self.view.notice
@@ -207,7 +206,6 @@ impl AppCore {
             if let Some(running) = target {
                 match self.commit_profile_switch(&checked.profile_id) {
                     Ok(()) => {
-                        self.switch_in_flight = false;
                         self.on_started(generation, Ok(running));
                     }
                     Err(error) => {
@@ -237,7 +235,6 @@ impl AppCore {
         };
         let snapshot = runtime::previous_start(&running, yaml);
         self.view.groups.clear();
-        self.switch_in_flight = true;
         let generation = self.begin_start();
         self.restore_snapshot(generation, Some(running), Ok(snapshot));
     }
@@ -276,10 +273,10 @@ impl AppCore {
         result: AppResult<Running>,
     ) {
         if generation != self.generation {
-            self.stop_cancelled_switch(result.ok());
+            self.stop_disconnected_core(result.ok());
             return;
         }
-        self.switch_in_flight = false;
+        self.start_in_flight = false;
         self.connection_source = "恢复上次成功的配置";
         match result {
             Ok(running) => self.on_started(generation, Ok(running)),
@@ -305,16 +302,6 @@ impl AppCore {
                 self.release_sysproxy();
             }
         }
-    }
-
-    fn stop_cancelled_switch(&mut self, running: Option<Running>) {
-        let layout = self.layout.clone();
-        self.spawn(async move {
-            if let Some(running) = running {
-                runtime::stop(running, &layout).await;
-            }
-            Internal::ProfileSwitchStopped
-        });
     }
 
     fn reject_profile_switch(&mut self, id: &str, error: &AppError) {

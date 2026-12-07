@@ -71,8 +71,9 @@ struct AppCore {
     /// Only the newest requested profile may commit after its preflight.
     profile_switch_request: u64,
     profile_switch: Option<profile_switch::PendingSwitch>,
-    /// The switch worker owns the listener until it starts, restores or stops its core.
-    switch_in_flight: bool,
+    /// A start or switch worker can still own a core after a disconnect request.
+    start_in_flight: bool,
+    queued_profile_removals: HashSet<ProfileId>,
     delay_tests: delays::DelayTests,
     connectivity_request: u64,
     connectivity_task: Option<tokio::task::JoinHandle<()>>,

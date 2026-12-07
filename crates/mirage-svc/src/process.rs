@@ -49,29 +49,32 @@ pub struct CoreHandle {
 
 impl CoreHandle {
     /// Exit code once the process has ended, without blocking.
-    pub fn try_exit(&mut self) -> Option<i32> {
-        match self.child.try_wait() {
-            Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
-            Ok(None) => None,
-            // A query error is treated as "gone"; the caller reports it.
-            Err(_) => Some(-1),
-        }
+    pub fn try_exit(&mut self) -> std::io::Result<Option<i32>> {
+        Ok(self
+            .child
+            .try_wait()?
+            .map(|status| status.code().unwrap_or(-1)))
     }
 
-    /// Graceful stop first, then terminate: the service must never leave TUN
-    /// routes behind because the core ignored a console signal.
-    pub fn stop(&mut self, grace: Duration) {
-        // The core has no window and no Ctrl+C handler; a console signal would
-        // be a no-op, so this is a bounded wait followed by TerminateProcess.
+    pub fn stop(&mut self, grace: Duration) -> std::io::Result<i32> {
+        if let Some(code) = self.try_exit()? {
+            return Ok(code);
+        }
+        if let Err(error) = self.child.kill() {
+            return self.try_exit()?.ok_or(error);
+        }
         let deadline = Instant::now() + grace;
-        if self.child.kill().is_ok() {
-            while Instant::now() < deadline {
-                if self.child.try_wait().ok().flatten().is_some() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
+        loop {
+            if let Some(code) = self.try_exit()? {
+                return Ok(code);
             }
-            let _ = self.child.wait();
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "尚未确认 TUN 内核退出",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }

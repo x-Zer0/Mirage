@@ -43,9 +43,9 @@ pub async fn serve(shell: Arc<CoreShell>) -> anyhow::Result<()> {
             if let Err(error) = session(&mut pipe, shell.clone()).await {
                 log::warn(&format!("owner connection ended: {error:#}"));
             }
-            shell
-                .stop()
-                .map_err(|(_, detail)| anyhow::anyhow!(detail))?;
+            if let Err((_, detail)) = shell.stop() {
+                log::warn(&format!("owner cleanup pending: {detail}"));
+            }
         } else {
             log::warn(&format!("client rejected pid={pid}"));
         }
@@ -55,9 +55,6 @@ pub async fn serve(shell: Arc<CoreShell>) -> anyhow::Result<()> {
         let _ = pipe.disconnect();
         pipe = next;
     }
-    shell
-        .stop()
-        .map_err(|(_, detail)| anyhow::anyhow!(detail))?;
     Ok(())
 }
 
@@ -184,7 +181,7 @@ fn dispatch_sync(shell: &CoreShell, request: Request) -> Result<Response, (Error
         }
         Request::Status => Ok(Response::Status(shell.status())),
         Request::Cleanup => {
-            shell.clean_leftover();
+            shell.stop()?;
             Ok(Response::Ok)
         }
         _ => Err((ErrorKind::Busy, "当前会话不接受该命令".into())),

@@ -74,6 +74,11 @@ impl AppCore {
         self.view.groups.clear();
         self.reset_delay_tests();
         self.reset_connectivity();
+        if self.after_proxy_restore == AfterProxyRestore::Disconnect {
+            self.view.runtime = RuntimeStatus::Stopped;
+            self.disconnect();
+            return;
+        }
         self.schedule_restart(detail);
     }
 

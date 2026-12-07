@@ -27,7 +27,8 @@ pub fn write(path: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
-fn replace(from: &Path, to: &Path) -> io::Result<()> {
+/// Publish a fully written sibling file with a write-through rename.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     let from_w = wide(from);
     let to_w = wide(to);
     // SAFETY: both paths are NUL-terminated UTF-16 buffers alive for the call.

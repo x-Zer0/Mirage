@@ -138,13 +138,13 @@ pub(super) enum Internal {
     ProfileSwitchChecked(u64, Box<Result<runtime::PreparedStart, AppError>>),
     ProfileSwitchStarted(Box<super::profile_switch::SwitchStarted>),
     ProfileSwitchRestored(u64, Box<Result<Running, AppError>>),
-    ProfileSwitchStopped,
     CoreExited {
         generation: u64,
         detail: String,
     },
     Groups(u64, u64, Result<Vec<ProxyGroupView>, AppError>),
-    Stopped(u64),
+    Stopped(u64, bool),
+    RemovalCleanup(Result<(), AppError>),
     NodeDelay(u64, u64, super::delays::DelayEvent),
     RestartDue(u64),
     /// Startup account refresh fallback when no connection finished first.

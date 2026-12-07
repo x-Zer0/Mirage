@@ -20,9 +20,16 @@ pwsh -File scripts/package.ps1 -Iscc 'D:\Tools\Inno Setup\ISCC.exe' -CargoAbout 
 
 脚本校验并复用已下载的官方核心 / geodata，缺失时按固定 SHA256 下载；锁定依赖构建整个 workspace，生成许可证清单，再编译安装包并使用 PowerShell 自带 `Compress-Archive` 生成便携 ZIP，无需额外压缩工具。首次执行 cargo-about 若提示缺少其他平台 crate，先在联网环境执行一次 `cargo fetch --locked`，之后许可证生成使用 `--offline --locked --fail`。
 
-本地执行 `.\scripts\package.ps1` 时，脚本优先使用环境变量 `MIRAGE_TUN_SIGNING_KEY`。未设置时，脚本使用当前 Windows 账户解密 `%LOCALAPPDATA%\Mirage-Release\tun-signing-key.dpapi`。如果加密文件位于其他目录，使用 `-SigningKeyFile <文件路径>` 指定它，该参数优先于环境变量。文件格式为当前用户 DPAPI 加密的 PKCS#8 DER。GitHub Actions 使用 `release` 环境中的同名 secret。本地与 CI 沿用同一把发布密钥，具体格式见下方「TUN 发布签名」。打包时随包的 helper 会复验签名和六个组件文件。
+本地直接执行 `.\scripts\package.ps1` 即可打包。签名密钥按以下顺序选取。
 
-输出：
+1. 显式传入的 `-SigningKeyFile <文件路径>`。文件格式为当前 Windows 用户 DPAPI 加密的 PKCS#8 DER。
+2. 环境变量 `MIRAGE_TUN_SIGNING_KEY`，内容为 Base64 编码的 PKCS#8 DER。
+3. 当前用户的发布密钥文件 `%LOCALAPPDATA%\Mirage-Release\tun-signing-key.dpapi`。
+4. 前三项均未配置时，脚本在同一目录首次生成 `tun-local-signing-key.dpapi`，用当前用户的 DPAPI 保护，后续打包复用。使用这把密钥的安装版、便携版和校验文件输出到 `dist/local/`。其 TUN 签名仅适用于信任该本地密钥的服务。
+
+本地制作正式发布包时，配置与 CI 相同的发布密钥并执行 `.\scripts\package.ps1 -RequireReleaseKey`。缺少发布密钥时，该命令会立即报错。GitHub Actions 从 `release` 环境读取同名 secret。两种打包方式都会用随包 helper 复验签名和六个组件文件。
+
+使用发布密钥时，输出如下：
 
 - `dist/Mirage-<版本>-windows-x64-setup.exe`
 - `dist/Mirage-<版本>-windows-x64-portable.zip`
