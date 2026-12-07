@@ -8,6 +8,7 @@ use crate::cores::mihomo::compose::{Composed, UserOverlay};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::overrides::hosts::{self, Hosts};
 use crate::overrides::rules::{self, Rules};
+use crate::storage::meta::SettingsFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverrideKind {
@@ -20,6 +21,13 @@ impl OverrideKind {
         match self {
             Self::Rules => "附加规则",
             Self::Hosts => "Hosts",
+        }
+    }
+
+    fn enabled_flag(self, settings: &mut SettingsFile) -> &mut bool {
+        match self {
+            Self::Rules => &mut settings.custom_rules_enabled,
+            Self::Hosts => &mut settings.custom_hosts_enabled,
         }
     }
 }
@@ -67,11 +75,11 @@ impl AppCore {
         }
     }
 
-    pub(super) fn save_override(&mut self, kind: OverrideKind, enabled: bool, text: String) {
+    pub(super) fn save_override(&mut self, kind: OverrideKind, text: String) {
         if self.override_view(kind).saving {
             return;
         }
-        let user = match self.override_candidate(kind, enabled, &text) {
+        let user = match self.override_candidate(kind, &text) {
             Ok(user) => user,
             Err(errors) => {
                 self.view.notice = Some(Notice::error(format!(
@@ -89,7 +97,7 @@ impl AppCore {
             .then(|| self.overlay_check(user))
             .flatten();
         let Some(check) = check else {
-            self.commit_override(kind, enabled, text, None);
+            self.commit_override(kind, text, None);
             return;
         };
         self.override_view(kind).saving = true;
@@ -98,7 +106,6 @@ impl AppCore {
         self.spawn(async move {
             Internal::OverrideChecked {
                 kind,
-                enabled,
                 text,
                 checked,
                 generation,
@@ -111,19 +118,12 @@ impl AppCore {
     fn override_candidate(
         &self,
         kind: OverrideKind,
-        enabled: bool,
         text: &str,
     ) -> Result<UserOverlay, Vec<String>> {
         let mut user = self.user_overlay();
         match kind {
-            OverrideKind::Rules => {
-                let parsed = rules::parse_yaml(text)?;
-                user.rules = if enabled { parsed } else { Vec::new() };
-            }
-            OverrideKind::Hosts => {
-                let parsed = hosts::parse(text)?;
-                user.hosts = if enabled { parsed } else { Vec::new() };
-            }
+            OverrideKind::Rules => user.rules = rules::parse_yaml(text)?,
+            OverrideKind::Hosts => user.hosts = hosts::parse(text)?,
         }
         Ok(user)
     }
@@ -131,7 +131,6 @@ impl AppCore {
     pub(super) fn on_override_checked(
         &mut self,
         kind: OverrideKind,
-        enabled: bool,
         text: String,
         checked: ScriptCheck,
         generation: Option<u64>,
@@ -139,14 +138,14 @@ impl AppCore {
     ) {
         self.override_view(kind).saving = false;
         let current = self
-            .override_candidate(kind, enabled, &text)
+            .override_candidate(kind, &text)
             .ok()
             .and_then(|user| self.overlay_check(user))
             .map(|check| self.override_check_key(&check));
         if generation != self.running.as_ref().map(|_| self.generation)
             || current.as_ref() != Some(&checked)
         {
-            self.save_override(kind, enabled, text);
+            self.save_override(kind, text);
             return;
         }
         match result {
@@ -155,7 +154,7 @@ impl AppCore {
                 if let Some(generation) = generation {
                     self.checked_overlay = Some((generation, checked.clone(), composed));
                 }
-                self.commit_override(kind, enabled, text, Some(notes));
+                self.commit_override(kind, text, Some(notes));
                 self.finish_script_check(&checked, None);
             }
             Err(e) => {
@@ -176,17 +175,11 @@ impl AppCore {
         }
     }
 
-    /// Writes the file and the switch, then hot-applies them if connected.
+    /// Writes the validated text, then hot-applies it if connected.
     /// `notes`: the overlay's notes from the check, when one ran.
-    fn commit_override(
-        &mut self,
-        kind: OverrideKind,
-        enabled: bool,
-        text: String,
-        notes: Option<Vec<String>>,
-    ) {
+    fn commit_override(&mut self, kind: OverrideKind, text: String, notes: Option<Vec<String>>) {
         let action = format!("保存{}", kind.label());
-        if let Err(e) = self.store_override(kind, enabled, &text) {
+        if let Err(e) = self.store_override(kind, &text) {
             self.checked_overlay = None;
             self.record_operation(&action, "", "手动", "失败", &e.user_message());
             self.view.notice = Some(error_notice(&e));
@@ -215,24 +208,17 @@ impl AppCore {
             }
         };
         // Skipped-rule notes concern the rules tab only.
-        if kind == OverrideKind::Rules
-            && let Some(notes) = &notes
-        {
+        if kind == OverrideKind::Rules && (notes.is_some() || count == 0) {
             self.view.rules.notes = notes
-                .iter()
+                .into_iter()
+                .flatten()
                 .filter(|n| n.starts_with("跳过") || n.contains("find-process-mode"))
-                .cloned()
                 .collect();
         }
         self.refresh_override_views();
         self.refresh_scripts_view();
-        self.record_operation(
-            &action,
-            "",
-            "手动",
-            "成功",
-            &format!("{count} 条{}", if enabled { "" } else { "（未启用）" }),
-        );
+        self.record_operation(&action, "", "手动", "成功", &format!("{count} 条"));
+        self.failed_overlay = None;
         let reload = self.sync_user_overlay();
         let mut message = format!(
             "{}已保存{}",
@@ -251,24 +237,28 @@ impl AppCore {
         self.view.notice = Some(info_notice(message));
     }
 
-    fn store_override(&mut self, kind: OverrideKind, enabled: bool, text: &str) -> AppResult<()> {
-        match kind {
-            OverrideKind::Rules => Rules::save(&self.layout, text)?,
-            OverrideKind::Hosts => Hosts::save(&self.layout, text)?,
-        }
-        let flag = match kind {
-            OverrideKind::Rules => &mut self.settings.custom_rules_enabled,
-            OverrideKind::Hosts => &mut self.settings.custom_hosts_enabled,
+    fn store_override(&mut self, kind: OverrideKind, text: &str) -> AppResult<()> {
+        let write = |text: &str| match kind {
+            OverrideKind::Rules => Rules::save(&self.layout, text),
+            OverrideKind::Hosts => Hosts::save(&self.layout, text),
         };
-        let previous = std::mem::replace(flag, enabled);
-        let saved = self.save_settings_file();
-        if saved.is_err() {
-            match kind {
-                OverrideKind::Rules => self.settings.custom_rules_enabled = previous,
-                OverrideKind::Hosts => self.settings.custom_hosts_enabled = previous,
-            }
+        write(text)?;
+        if std::mem::replace(kind.enabled_flag(&mut self.settings), true) {
+            return Ok(());
         }
-        saved
+        // Only legacy disabled overrides need a second file updated.
+        if let Err(error) = self.save_settings_file() {
+            *kind.enabled_flag(&mut self.settings) = false;
+            let previous = match kind {
+                OverrideKind::Rules => &self.rules.text,
+                OverrideKind::Hosts => &self.hosts.text,
+            };
+            if let Err(rollback) = write(previous) {
+                tracing::warn!(%rollback, "could not restore disabled override text");
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Check against the selected profile's active revision, as the next

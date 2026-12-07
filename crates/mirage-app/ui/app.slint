@@ -127,11 +127,9 @@ export component MainWindow inherits Window {
     in property <bool> hosts-saving;
     // Hosts working copy, kept here like the rules one so switching tabs
     // or pages keeps the edits; replaced whenever the saved values change.
-    in-out property <bool> hosts-edit-enabled;
     in-out property <string> hosts-edit-text;
-    changed hosts-enabled => { root.hosts-edit-enabled = root.hosts-enabled; }
     changed hosts-text => { root.hosts-edit-text = root.hosts-text; }
-    callback save-hosts(bool, string);
+    callback save-hosts(string);
     in property <[LoopbackRow]> loopback-rows;
     in property <string> loopback-summary;
     in property <bool> loopback-loading;
@@ -148,7 +146,6 @@ export component MainWindow inherits Window {
     in property <[string]> rules-errors;
     in property <[string]> rules-notes;
     in property <bool> rules-saving;
-    in-out property <bool> rules-enabled;
     in-out property <bool> rules-yaml-mode;
     in-out property <string> rules-yaml;
     in-out property <string> rules-mode-error;
@@ -159,7 +156,7 @@ export component MainWindow inherits Window {
     callback rules-to-yaml() -> string;
     callback rules-from-yaml(string) -> string;
     callback rules-reset();
-    callback save-rules(bool, bool, string);
+    callback save-rules(bool, string);
     // Script override properties and callbacks.
     in property <[ScriptRow]> script-rows;
     in property <bool> scripts-saving;
@@ -390,19 +387,18 @@ export component MainWindow inherits Window {
                 tab <=> root.rules-tab;
                 hosts-enabled: root.hosts-enabled;
                 hosts-text: root.hosts-text;
-                hosts-edit-enabled <=> root.hosts-edit-enabled;
                 hosts-edit-text <=> root.hosts-edit-text;
                 hosts-count: root.hosts-count;
                 hosts-errors: root.hosts-errors;
                 hosts-saving: root.hosts-saving;
-                save-hosts(enabled, text) => { root.save-hosts(enabled, text); }
+                save-hosts(text) => { root.save-hosts(text); }
                 rule-rows: root.rule-rows;
                 rules-count: root.rules-count;
                 rules-errors: root.rules-errors;
                 rules-notes: root.rules-notes;
                 rules-saving: root.rules-saving;
                 rule-mode: root.routing-mode <= 0;
-                rules-enabled <=> root.rules-enabled;
+                rules-saved-enabled: root.rules-saved-enabled;
                 rules-yaml-mode <=> root.rules-yaml-mode;
                 rules-yaml <=> root.rules-yaml;
                 rules-mode-error <=> root.rules-mode-error;
@@ -432,7 +428,7 @@ export component MainWindow inherits Window {
                 rules-to-yaml => { return root.rules-to-yaml(); }
                 rules-from-yaml(text) => { return root.rules-from-yaml(text); }
                 rules-reset => { root.rules-reset(); }
-                save-rules(enabled, yaml-mode, text) => { root.save-rules(enabled, yaml-mode, text); }
+                save-rules(yaml-mode, text) => { root.save-rules(yaml-mode, text); }
                 script-rows: root.script-rows;
                 script-egress-text: root.script-egress-text;
                 scripts-saving: root.scripts-saving;
@@ -655,7 +651,7 @@ export component MainWindow inherits Window {
             wrap: word-wrap;
         }
         Text {
-            text: "删除后需点击“保存”才会生效。";
+            text: "点击“保存并应用”后，删除才会生效。";
             color: Theme.text-muted;
             font-size: 12px;
             wrap: word-wrap;

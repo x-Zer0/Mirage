@@ -137,6 +137,7 @@ pub struct SettingsFile {
     pub connection_log_limit: usize,
     #[serde(default = "default_operation_log_days")]
     pub operation_log_days: usize,
+    /// A legacy disabled override stays inactive until the user saves that tab.
     #[serde(default = "default_true")]
     pub custom_rules_enabled: bool,
     #[serde(default = "default_true")]

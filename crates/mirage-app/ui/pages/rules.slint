@@ -1,7 +1,6 @@
 import { Button, CheckBox, ComboBox, ListView, TextEdit } from "std-widgets.slint";
 import { Theme } from "../components/theme.slint";
-import { Card } from "../components/card.slint";
-import { HelpIcon } from "../components/help-icon.slint";
+import { PageScroll } from "../components/page-scroll.slint";
 import { IconButton } from "../components/icon-button.slint";
 
 export struct RuleRow {
@@ -31,6 +30,71 @@ export struct ScriptRow {
     fetching: bool,
 }
 
+component TabHeader inherits HorizontalLayout {
+    in property <string> summary;
+    spacing: 8px;
+    min-height: 32px;
+    vertical-stretch: 0;
+    Text {
+        text: root.summary;
+        color: Theme.text-muted;
+        font-size: 12px;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        overflow: elide;
+    }
+    @children
+}
+
+component TabHelp inherits Text {
+    color: Theme.text-muted;
+    font-size: 12px;
+    wrap: word-wrap;
+    vertical-stretch: 0;
+    min-width: 0px;
+}
+
+component TabMessages inherits PageScroll {
+    in property <[string]> messages;
+    in property <color> message-color: Theme.danger;
+    content-padding: 0px;
+    height: min(64px, 28px * root.messages.length);
+    vertical-stretch: 0;
+    VerticalLayout {
+        spacing: 4px;
+        for message in root.messages: TabHelp { text: message; color: root.message-color; }
+    }
+}
+
+component TabFooter inherits HorizontalLayout {
+    in property <string> save-text: "保存并应用";
+    in property <bool> reset-enabled;
+    in property <bool> save-enabled;
+    callback reset();
+    callback save();
+    spacing: 8px;
+    vertical-stretch: 0;
+    TabHelp {
+        text: "已连接时，配置变更会先校验再热重载。";
+        horizontal-stretch: 1;
+        vertical-alignment: center;
+    }
+    Button {
+        text: "放弃修改";
+        enabled: root.reset-enabled;
+        clicked => { root.reset(); }
+    }
+    Button {
+        text: root.save-text;
+        enabled: root.save-enabled;
+        primary: true;
+        icon: @image-url("../../assets/icons/lucide/check.svg");
+        colorize-icon: true;
+        clicked => { root.save(); }
+    }
+}
+
 // Extra rules tab (iteration 2 §3). The working list lives in Rust on the
 // UI thread; edits reach the core only on "保存".
 component RulesTab inherits VerticalLayout {
@@ -40,7 +104,7 @@ component RulesTab inherits VerticalLayout {
     in property <[string]> notes;
     in property <bool> saving;
     in property <bool> rule-mode;
-    in-out property <bool> enabled;
+    in property <bool> saved-enabled;
     in-out property <bool> yaml-mode;
     in-out property <string> yaml;
     in-out property <string> mode-error;
@@ -51,36 +115,13 @@ component RulesTab inherits VerticalLayout {
     callback to-yaml() -> string;
     callback from-yaml(string) -> string;
     callback reset();
-    callback save(bool, bool, string);
+    callback save(bool, string);
 
     min-height: 0px;
     spacing: 12px;
 
-    HorizontalLayout {
-        spacing: 8px;
-        vertical-stretch: 0;
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
-            horizontal-stretch: 1;
-            CheckBox { text: "启用附加规则"; checked <=> root.enabled; horizontal-stretch: 0; }
-            HelpIcon {
-                text: "附加规则插在订阅规则之前，优先命中；全局一份，对所有配置生效。\n目标“代理（当前节点）”保存为 CURRENT-PROXY，走当前运行配置的主策略组（节点页第一个分组）选中的节点，切换配置后自动跟随。\nYAML 中写的其他策略名、规则集或子规则在当前配置中不存在时跳过该条并提示，不影响其他规则。\n不允许 MATCH。保存前用当前配置做一次内核校验；已连接时保存后热重载。";
-            }
-            Text {
-                text: "已保存 " + root.count + " 条";
-                color: Theme.text-muted;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
-            if !root.yaml-mode: Button {
-                text: "添加规则";
-                icon: @image-url("../../assets/icons/lucide/plus.svg");
-                colorize-icon: true;
-                clicked => { root.add-rule(); }
-            }
-        }
-        // Pinned to the right edge of the row.
+    TabHeader {
+        summary: "已保存 " + root.count + " 条" + (root.count > 0 && !root.saved-enabled ? " · 已停用，保存后启用" : "");
         ComboBox {
             model: ["可视化", "YAML"];
             current-index: root.yaml-mode ? 1 : 0;
@@ -102,20 +143,35 @@ component RulesTab inherits VerticalLayout {
                 self.current-index = root.yaml-mode ? 1 : 0;
             }
         }
+        if !root.yaml-mode: Button {
+            text: "添加规则";
+            icon: @image-url("../../assets/icons/lucide/plus.svg");
+            colorize-icon: true;
+            clicked => { root.add-rule(); }
+        }
     }
-    if !root.rule-mode: Text {
-        text: "当前不是“规则”路由模式，附加规则暂不生效。";
-        color: Theme.warn;
-        font-size: 12px;
-        wrap: word-wrap;
+    VerticalLayout {
+        spacing: 4px;
         vertical-stretch: 0;
+        TabHelp {
+            text: "所有配置共用这份列表。规则模式下，先从上到下匹配附加规则，再匹配订阅规则。清空后保存即可移除。";
+        }
+        TabHelp {
+            text: root.yaml-mode
+                ? "在 rules: 下每行写一条规则，不支持 MATCH。CURRENT-PROXY 跟随节点页第一个策略组。PROXY 优先使用同名策略，找不到时跟随第一个策略组。"
+                : "“代理（当前节点）”跟随节点页第一个策略组的选择。逻辑规则、规则集和子规则请在 YAML 中编辑。";
+        }
+        if root.yaml-mode: TabHelp {
+            text: "引用的策略、规则集或子规则缺失时会跳过该条。在可视化模式修改列表会重新生成 YAML 并移除注释。";
+        }
     }
-    for note in root.notes: Text {
-        text: note;
+    if !root.rule-mode: TabHelp {
+        text: "切换到“规则”路由模式后，附加规则才会参与匹配。";
         color: Theme.warn;
-        font-size: 12px;
-        wrap: word-wrap;
-        vertical-stretch: 0;
+    }
+    if root.notes.length > 0: TabMessages {
+        messages: root.notes;
+        message-color: Theme.warn;
     }
 
     if !root.yaml-mode: VerticalLayout {
@@ -123,7 +179,7 @@ component RulesTab inherits VerticalLayout {
         min-height: 0px;
         spacing: 8px;
         if root.rows.length == 0: Text {
-            text: "还没有附加规则，点击上方“添加规则”。";
+            text: "暂无附加规则，点击“添加规则”开始配置。";
             color: Theme.text-muted;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -131,60 +187,61 @@ component RulesTab inherits VerticalLayout {
         }
         if root.rows.length > 0: ListView {
             vertical-stretch: 1;
-            min-height: 120px;
+            min-height: 48px;
             for row[i] in root.rows: Rectangle {
-                height: 40px;
+                height: 52px;
                 HorizontalLayout {
                     x: 8px;
+                    y: (parent.height - self.height) / 2;
+                    height: 32px;
                     width: parent.width - 16px;
-                    spacing: 8px;
-                    Text { text: i + 1; width: 32px; color: Theme.text-muted; vertical-alignment: center; }
-                    Text {
-                        text: row.kind-index < 0 ? row.kind + "（高级）" : row.kind;
-                        width: 150px;
-                        color: Theme.text;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: row.payload + (row.no-resolve ? "  · no-resolve" : "");
-                        color: Theme.text;
-                        vertical-alignment: center;
-                        overflow: elide;
+                    spacing: 6px;
+                    Text { text: i + 1; width: 24px; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; }
+                    VerticalLayout {
                         horizontal-stretch: 1;
                         min-width: 0px;
+                        alignment: center;
+                        Text {
+                            text: row.payload;
+                            color: Theme.text;
+                            font-weight: 600;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: row.kind + (row.kind-index < 0 ? "（高级）" : "") + (row.no-resolve ? " · no-resolve" : "");
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
                     }
                     Text {
                         text: "→ " + (row.target == "CURRENT-PROXY" ? "代理（当前节点）" : row.target == "DIRECT" ? "直连" : row.target == "REJECT" ? "拒绝" : row.target);
                         color: Theme.text-muted;
                         vertical-alignment: center;
                         overflow: elide;
-                        width: 140px;
+                        width: 120px;
                     }
                     IconButton {
-                        y: 6px;
                         icon: @image-url("../../assets/icons/lucide/arrow-up.svg");
                         label: "上移";
                         enabled: i > 0;
                         clicked => { root.move-rule(i, -1); }
                     }
                     IconButton {
-                        y: 6px;
                         icon: @image-url("../../assets/icons/lucide/arrow-down.svg");
                         label: "下移";
                         enabled: i < root.rows.length - 1;
                         clicked => { root.move-rule(i, 1); }
                     }
                     IconButton {
-                        y: 6px;
                         icon: @image-url("../../assets/icons/lucide/pencil.svg");
                         label: "编辑";
                         enabled: row.kind-index >= 0;
                         clicked => { root.edit-rule(i); }
                     }
                     IconButton {
-                        y: 6px;
                         icon: @image-url("../../assets/icons/lucide/trash-2.svg");
                         label: "删除";
                         clicked => { root.delete-rule(i); }
@@ -198,64 +255,27 @@ component RulesTab inherits VerticalLayout {
             }
         }
     }
-    if root.yaml-mode: VerticalLayout {
+    if root.yaml-mode: TextEdit {
+        text <=> root.yaml;
         vertical-stretch: 1;
-        min-height: 0px;
-        spacing: 8px;
-        Text {
-            text: "格式与 Mihomo 相同：rules: 下每行一条，目标写 CURRENT-PROXY 表示走节点页选中的节点（当前配置的主策略组）；写 PROXY 时按 Mihomo 原义指向配置中名为 PROXY 的分组，配置中没有时同样走主策略组。逻辑规则、RULE-SET、SUB-RULE 等只能在这里编辑。可视化模式下改动后会重新生成 YAML，注释不保留。";
-            color: Theme.text-muted;
-            font-size: 12px;
-            wrap: word-wrap;
-            vertical-stretch: 0;
-        }
-        TextEdit {
-            text <=> root.yaml;
-            vertical-stretch: 1;
-            min-height: 160px;
-            wrap: no-wrap;
-            font-size: 15px;
-            placeholder-text: "rules:\n  - DOMAIN-SUFFIX,example.com,CURRENT-PROXY\n  - DOMAIN-SUFFIX,example.cn,DIRECT\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n  - AND,((DOMAIN-SUFFIX,example.org),(NETWORK,udp)),REJECT";
-            accessible-label: "附加规则 YAML";
-        }
+        min-height: 56px;
+        wrap: no-wrap;
+        font-size: 15px;
+        placeholder-text: "rules:\n  - DOMAIN-SUFFIX,example.com,CURRENT-PROXY\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve";
+        accessible-label: "附加规则 YAML";
     }
-    if root.mode-error != "": Text {
-        text: root.mode-error;
-        color: Theme.danger;
-        font-size: 12px;
-        wrap: word-wrap;
-        vertical-stretch: 0;
+    if root.mode-error != "": TabMessages {
+        messages: [root.mode-error];
     }
-    if root.errors.length > 0: Card {
-        vertical-stretch: 0;
-        VerticalLayout {
-            spacing: 4px;
-            for line in root.errors: Text {
-                text: line;
-                color: Theme.danger;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-        }
+    if root.errors.length > 0: TabMessages {
+        messages: root.errors;
     }
-    // Bottom right, in the settings page's order.
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: end;
-        vertical-stretch: 0;
-        Button {
-            text: "放弃修改";
-            enabled: !root.saving;
-            clicked => { root.reset(); }
-        }
-        Button {
-            text: root.saving ? "正在校验…" : "保存规则";
-            primary: true;
-            enabled: !root.saving;
-            icon: @image-url("../../assets/icons/lucide/check.svg");
-            colorize-icon: true;
-            clicked => { root.save(root.enabled, root.yaml-mode, root.yaml); }
-        }
+    TabFooter {
+        reset-enabled: !root.saving;
+        save-enabled: !root.saving;
+        save-text: root.saving ? "正在校验…" : "保存并应用";
+        reset => { root.reset(); }
+        save => { root.save(root.yaml-mode, root.yaml); }
     }
 }
 
@@ -267,84 +287,43 @@ component HostsTab inherits VerticalLayout {
     in property <int> count;
     in property <[string]> errors;
     in property <bool> saving;
-    in-out property <bool> enabled;
     in-out property <string> text;
-    callback save(bool, string);
+    callback save(string);
 
     min-height: 0px;
     spacing: 12px;
 
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: start;
-        vertical-stretch: 0;
-        CheckBox { text: "启用 Hosts"; checked <=> root.enabled; horizontal-stretch: 0; }
-        HelpIcon {
-            text: "保存前会用当前配置做一次内核校验；已连接时保存后热重载。";
-        }
-        Text {
-            text: "已保存 " + root.count + " 个域名";
-            color: Theme.text-muted;
-            font-size: 12px;
-            vertical-alignment: center;
-        }
+    TabHeader {
+        summary: "已保存 " + root.count + " 个域名" + (root.count > 0 && !root.saved-enabled ? " · 已停用，保存后启用" : "");
     }
-    Text {
-        text: "只写入 Mirage 内核的运行配置，不修改系统 hosts 文件，只对经过 Mirage 的流量生效：直连、经代理节点转发和 TUN 下的 DNS 解析都会使用映射。经代理时节点连接的是映射后的 IP，请确认节点能访问该地址。";
-        color: Theme.text-muted;
-        font-size: 12px;
-        wrap: word-wrap;
+    VerticalLayout {
+        spacing: 4px;
         vertical-stretch: 0;
-    }
-    Text {
-        text: "每行一个 IP，后接一个或多个域名，空格分隔；# 开头为注释。支持 *.example.com（一级子域）和 +.example.com（本身及所有子域）。";
-        color: Theme.text-muted;
-        font-size: 12px;
-        wrap: word-wrap;
-        vertical-stretch: 0;
+        TabHelp {
+            text: "所有配置共用这些映射，仅作用于经过 Mirage 的流量。直连、代理和 TUN DNS 都会使用映射，代理节点需能访问映射后的 IP。清空后保存即可移除。";
+        }
+        TabHelp {
+            text: "每行先写 IP，再写一个或多个域名，用空格分隔。# 后可写注释。*.example.com 匹配一级子域，+.example.com 匹配域名本身及所有子域。";
+        }
     }
     TextEdit {
         text <=> root.text;
         vertical-stretch: 1;
-        min-height: 160px;
+        min-height: 56px;
         wrap: no-wrap;
         font-size: 15px;
         placeholder-text: "# 示例\n192.168.1.10   nas.local\n10.0.0.1       *.dev.example.com   api.example.com\n::1            v6.local";
         accessible-label: "Hosts";
     }
-    if root.errors.length > 0: Card {
-        vertical-stretch: 0;
-        VerticalLayout {
-            spacing: 4px;
-            for line in root.errors: Text {
-                text: line;
-                color: Theme.danger;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-        }
+    if root.errors.length > 0: TabMessages {
+        messages: root.errors;
     }
-    // Bottom right, in the settings page's order.
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: end;
-        vertical-stretch: 0;
-        Button {
-            text: "放弃修改";
-            enabled: !root.saving;
-            clicked => {
-                root.enabled = root.saved-enabled;
-                root.text = root.saved-text;
-            }
-        }
-        Button {
-            text: root.saving ? "正在校验…" : "保存 Hosts";
-            primary: true;
-            enabled: !root.saving;
-            icon: @image-url("../../assets/icons/lucide/check.svg");
-            colorize-icon: true;
-            clicked => { root.save(root.enabled, root.text); }
-        }
+    TabFooter {
+        reset-enabled: !root.saving;
+        save-enabled: !root.saving;
+        save-text: root.saving ? "正在校验…" : "保存并应用";
+        reset => { root.text = root.saved-text; }
+        save => { root.save(root.text); }
     }
 }
 
@@ -374,19 +353,15 @@ component ScriptsTab inherits VerticalLayout {
     min-height: 0px;
     spacing: 12px;
 
-    HorizontalLayout {
-        spacing: 8px;
-        vertical-stretch: 0;
-        HorizontalLayout {
-            alignment: start;
-            horizontal-stretch: 1;
-            Text {
-                text: "分流覆写脚本订阅";
-                font-size: 15px;
-                font-weight: 700;
-                color: Theme.text;
-                vertical-alignment: center;
-            }
+    TabHeader {
+        summary: (root.revision > 0 || root.rows.length > 0 ? root.rows.length + " 个脚本" : "")
+            + (root.dirty ? " · 有未保存的修改" : "");
+        Button {
+            text: "查看已保存规则";
+            icon: @image-url("../../assets/icons/lucide/eye.svg");
+            colorize-icon: true;
+            enabled: !root.saving;
+            clicked => { root.view-final-rules(); }
         }
         Button {
             text: "添加脚本";
@@ -397,26 +372,8 @@ component ScriptsTab inherits VerticalLayout {
             clicked => { root.add-script(); }
         }
     }
-    Text {
-        text: "适用范围：全部配置。所有订阅共用此脚本列表，优先级从上到下依次降低（排第 1 位的脚本最后执行、拥有最终修改权）。";
-        color: Theme.text-muted;
-        font-size: 12px;
-        wrap: word-wrap;
-        vertical-stretch: 0;
-    }
-    Text {
-        text: root.egress-text;
-        color: Theme.text-muted;
-        font-size: 12px;
-        wrap: word-wrap;
-        vertical-stretch: 0;
-    }
-    Text {
-        text: (root.dirty ? "有未保存的更改。" : "") + "添加、启停、排序、删除均需点击“保存并应用”后生效。";
-        color: root.dirty ? Theme.text : Theme.text-muted;
-        font-size: 12px;
-        wrap: word-wrap;
-        vertical-stretch: 0;
+    TabHelp {
+        text: "所有配置共用此列表。启用的脚本从下往上执行，靠上的脚本可以覆盖下方脚本的修改。添加、启停、排序或删除后，点击“保存并应用”生效。\n" + root.egress-text;
     }
     if root.revision > 0 || root.rows.length > 0: Text {
         text: root.status;
@@ -434,8 +391,8 @@ component ScriptsTab inherits VerticalLayout {
     }
     if root.rows.length == 0: Text {
         text: root.revision == 0 ? (root.status == "" ? "脚本列表尚未加载" : root.status)
-            : root.dirty ? "草稿已清空，点击“保存并应用”后移除全部脚本，也可撤销更改。"
-            : "暂无覆写脚本。点击右上角“添加脚本”输入名称和脚本地址。";
+            : root.dirty ? "列表已清空，保存后将移除全部脚本。"
+            : "暂无脚本订阅，点击“添加脚本”填写名称和脚本地址。";
         color: Theme.text-muted;
         wrap: word-wrap;
         horizontal-alignment: center;
@@ -461,7 +418,8 @@ component ScriptsTab inherits VerticalLayout {
                 }
                 CheckBox {
                     checked: row.enabled;
-                    enabled: root.revision > 0;
+                    enabled: root.revision > 0 && !root.saving;
+                    accessible-label: "启用脚本 " + row.name;
                     width: 24px;
                     horizontal-stretch: 0;
                     toggled => { root.toggle-script(row.id, self.checked); }
@@ -524,33 +482,17 @@ component ScriptsTab inherits VerticalLayout {
             }
         }
     }
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: end;
-        vertical-stretch: 0;
-        Button {
-            text: "查看已保存规则";
-            enabled: !root.saving;
-            clicked => { root.view-final-rules(); }
-        }
-        Button {
-            text: "撤销更改";
-            enabled: root.revision > 0 && (root.dirty || root.downloading) && !root.saving;
-            clicked => { root.reset-scripts(); }
-        }
-        Button {
-            text: root.saving ? "正在校验…" : root.downloading ? "正在下载…"
-                : !root.dirty && root.retry ? "重试应用" : "保存并应用";
-            primary: true;
-            enabled: root.revision > 0 && (root.dirty || root.retry) && !root.downloading && !root.saving;
-            icon: @image-url("../../assets/icons/lucide/check.svg");
-            colorize-icon: true;
-            clicked => { root.save-scripts(); }
-        }
+    TabFooter {
+        save-text: root.saving ? "正在校验…" : root.downloading ? "正在下载…"
+            : !root.dirty && root.retry ? "重试应用" : "保存并应用";
+        reset-enabled: root.revision > 0 && (root.dirty || root.downloading) && !root.saving;
+        save-enabled: root.revision > 0 && (root.dirty || root.retry) && !root.downloading && !root.saving;
+        reset => { root.reset-scripts(); }
+        save => { root.save-scripts(); }
     }
 }
 
-// Rules page (iteration 2 §0): extra rules and hosts, one global set each.
+// Rules, hosts and override scripts are shared across profiles.
 export component RulesPage inherits VerticalLayout {
     in-out property <int> tab;
     in property <[RuleRow]> rule-rows;
@@ -559,7 +501,7 @@ export component RulesPage inherits VerticalLayout {
     in property <[string]> rules-notes;
     in property <bool> rules-saving;
     in property <bool> rule-mode;
-    in-out property <bool> rules-enabled;
+    in property <bool> rules-saved-enabled;
     in-out property <bool> rules-yaml-mode;
     in-out property <string> rules-yaml;
     in-out property <string> rules-mode-error;
@@ -570,15 +512,14 @@ export component RulesPage inherits VerticalLayout {
     callback rules-to-yaml() -> string;
     callback rules-from-yaml(string) -> string;
     callback rules-reset();
-    callback save-rules(bool, bool, string);
+    callback save-rules(bool, string);
     in property <bool> hosts-enabled;
     in property <string> hosts-text;
     in property <int> hosts-count;
     in property <[string]> hosts-errors;
     in property <bool> hosts-saving;
-    in-out property <bool> hosts-edit-enabled;
     in-out property <string> hosts-edit-text;
-    callback save-hosts(bool, string);
+    callback save-hosts(string);
     // --- Override-script tab ---
     in property <[ScriptRow]> script-rows;
     in property <string> script-egress-text;
@@ -618,7 +559,7 @@ export component RulesPage inherits VerticalLayout {
         notes: root.rules-notes;
         saving: root.rules-saving;
         rule-mode: root.rule-mode;
-        enabled <=> root.rules-enabled;
+        saved-enabled: root.rules-saved-enabled;
         yaml-mode <=> root.rules-yaml-mode;
         yaml <=> root.rules-yaml;
         mode-error <=> root.rules-mode-error;
@@ -629,18 +570,17 @@ export component RulesPage inherits VerticalLayout {
         to-yaml => { return root.rules-to-yaml(); }
         from-yaml(text) => { return root.rules-from-yaml(text); }
         reset => { root.rules-reset(); }
-        save(enabled, yaml-mode, text) => { root.save-rules(enabled, yaml-mode, text); }
+        save(yaml-mode, text) => { root.save-rules(yaml-mode, text); }
     }
     if root.tab == 1: HostsTab {
         vertical-stretch: 1;
         saved-enabled: root.hosts-enabled;
         saved-text: root.hosts-text;
-        enabled <=> root.hosts-edit-enabled;
         text <=> root.hosts-edit-text;
         count: root.hosts-count;
         errors: root.hosts-errors;
         saving: root.hosts-saving;
-        save(enabled, text) => { root.save-hosts(enabled, text); }
+        save(text) => { root.save-hosts(text); }
     }
     if root.tab == 2: ScriptsTab {
         vertical-stretch: 1;

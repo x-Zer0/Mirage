@@ -70,11 +70,11 @@ pub fn wire(window: &MainWindow, commands: &mpsc::Sender<Command>) {
     let w = window.as_weak();
     window.on_rules_reset(move || {
         if let Some(w) = w.upgrade() {
-            reset(&w, &w.get_rules_saved_text(), w.get_rules_saved_enabled());
+            reset(&w, &w.get_rules_saved_text());
         }
     });
     let c = commands.clone();
-    window.on_save_rules(move |enabled, yaml_mode, text| {
+    window.on_save_rules(move |yaml_mode, text| {
         let text = if yaml_mode {
             text.to_string()
         } else {
@@ -84,7 +84,6 @@ pub fn wire(window: &MainWindow, commands: &mpsc::Sender<Command>) {
             &c,
             Command::SaveOverride {
                 kind: OverrideKind::Rules,
-                enabled,
                 text,
             },
         );
@@ -92,10 +91,9 @@ pub fn wire(window: &MainWindow, commands: &mpsc::Sender<Command>) {
 }
 
 /// Replaces the working copy with the saved state (startup, after a save, "放弃修改").
-pub fn reset(w: &MainWindow, text: &str, enabled: bool) {
+pub fn reset(w: &MainWindow, text: &str) {
     load(text, &rules::parse_yaml(text).unwrap_or_default());
     w.set_rules_yaml(text.into());
-    w.set_rules_enabled(enabled);
     w.set_rules_mode_error(SharedString::new());
 }
 

@@ -48,11 +48,7 @@ impl AppCore {
             Command::SaveSettings(input) => self.save_settings(input),
             Command::ListLoopback => self.list_loopback(),
             Command::SaveLoopback(states) => self.save_loopback(states),
-            Command::SaveOverride {
-                kind,
-                enabled,
-                text,
-            } => self.save_override(kind, enabled, text),
+            Command::SaveOverride { kind, text } => self.save_override(kind, text),
             Command::SetUiGeometry(geometry) => self.set_ui_geometry(geometry),
             Command::SetUpdatePolicy {
                 id,
@@ -165,12 +161,11 @@ impl AppCore {
             Internal::LoopbackSaved(result) => self.on_loopback_saved(result),
             Internal::OverrideChecked {
                 kind,
-                enabled,
                 text,
                 checked,
                 generation,
                 result,
-            } => self.on_override_checked(kind, enabled, text, checked, generation, result),
+            } => self.on_override_checked(kind, text, checked, generation, result),
             Internal::OverlayApplied {
                 generation,
                 attempted,

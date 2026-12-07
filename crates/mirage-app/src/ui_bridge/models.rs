@@ -252,11 +252,11 @@ fn apply_settings(w: &MainWindow, s: &AppStateView) {
 fn apply_rules(w: &MainWindow, s: &AppStateView, prev: Option<&AppStateView>) {
     let r = &s.rules;
     // A new saved state replaces the working copy; errors or notes alone do not.
-    if prev.is_none_or(|p| p.rules.text != r.text || p.rules.enabled != r.enabled) {
+    if prev.is_none_or(|p| p.rules.text != r.text) {
         w.set_rules_saved_text(r.text.clone().into());
-        w.set_rules_saved_enabled(r.enabled);
-        super::rules_editor::reset(w, &r.text, r.enabled);
+        super::rules_editor::reset(w, &r.text);
     }
+    w.set_rules_saved_enabled(r.enabled);
     w.set_rules_count(i32::try_from(r.count).unwrap_or(i32::MAX));
     w.set_rules_errors(rc(r.errors.iter().map(|e| SharedString::from(e.as_str()))));
     w.set_rules_notes(rc(r.notes.iter().map(|e| SharedString::from(e.as_str()))));

@@ -177,12 +177,11 @@ fn wire_settings(window: &MainWindow, commands: &Commands) {
     let c = commands.clone();
     window.on_update_geodata(move || send(&c, Command::UpdateGeodata));
     let c = commands.clone();
-    window.on_save_hosts(move |enabled, text| {
+    window.on_save_hosts(move |text| {
         send(
             &c,
             Command::SaveOverride {
                 kind: crate::app::OverrideKind::Hosts,
-                enabled,
                 text: text.into(),
             },
         )

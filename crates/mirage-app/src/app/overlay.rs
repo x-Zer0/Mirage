@@ -231,7 +231,7 @@ impl AppCore {
         if user.rules.is_empty() && user.hosts.is_empty() {
             ""
         } else {
-            "；可能由附加规则或 Hosts 导致，可在“规则”页停用后重试"
+            "；请检查“规则”页的附加规则和 Hosts，修正后保存并重试"
         }
     }
 

@@ -58,10 +58,9 @@ pub enum Command {
     ListLoopback,
     /// SID and wanted exemption of every listed app.
     SaveLoopback(Vec<(String, bool)>),
-    /// Rules page "保存": enable switch and full text (YAML or hosts format).
+    /// Rules page "保存": full text (YAML or hosts format).
     SaveOverride {
         kind: super::overrides::OverrideKind,
-        enabled: bool,
         text: String,
     },
     SetUiGeometry(crate::storage::meta::UiGeometry),
@@ -159,7 +158,6 @@ pub(super) enum Internal {
     LoopbackSaved(Result<usize, AppError>),
     OverrideChecked {
         kind: super::overrides::OverrideKind,
-        enabled: bool,
         text: String,
         checked: super::script_status::ScriptCheck,
         generation: Option<u64>,
