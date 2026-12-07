@@ -1,7 +1,7 @@
 //! Validate and start a switch target before saving it as the selected profile.
 use super::runtime::{self, PreparedStart, Running};
 use super::script_status::ScriptCheck;
-use super::state::{Notice, Retry, RuntimeStatus, stage_label};
+use super::state::{Notice, Retry, RuntimeStatus};
 use super::{AppCore, Internal, info_notice};
 use crate::domain::error::{AppError, AppErrorKind, AppResult};
 use crate::domain::model::ProfileId;
@@ -292,7 +292,7 @@ impl AppCore {
                     .unwrap_or_default();
                 self.record_operation("恢复配置", &name, "系统", "失败", &error.user_message());
                 self.view.runtime = RuntimeStatus::Failed("恢复配置失败".into());
-                let notice = Notice::error(format!("恢复配置失败：{}", error.user_message()));
+                let notice = Notice::from_error(&error).with_context("恢复配置失败");
                 self.view.notice = Some(if super::tun::setup_failed(&error) {
                     notice.with_retry(Retry::Connect)
                 } else {
@@ -307,11 +307,8 @@ impl AppCore {
     fn reject_profile_switch(&mut self, id: &str, error: &AppError) {
         let name = self.profile_log_name(id);
         self.record_operation("切换配置", &name, "手动", "失败", &error.user_message());
-        let notice = Notice::error(format!(
-            "无法切换到「{name}」，仍保留当前配置：{}",
-            error.user_message()
-        ))
-        .with_stage(stage_label(error.stage));
+        let notice = Notice::from_error(error)
+            .with_context(&format!("无法切换到「{name}」，仍保留当前配置"));
         self.view.notice = Some(if super::tun::setup_failed(error) {
             notice.with_retry(Retry::SwitchProfile(id.to_owned()))
         } else {

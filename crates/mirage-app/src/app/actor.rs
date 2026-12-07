@@ -49,7 +49,7 @@ impl AppCore {
         };
         view.system_proxy_wanted = settings.system_proxy;
         view.tun_wanted = settings.tun_enabled;
-        view.service_installed = crate::platform::windows::service::installed();
+        view.refresh_service_status();
         view.routing_mode = settings.routing_mode;
         let operation_logs = OperationLogs::load(&layout, settings.operation_log_days)
             .unwrap_or_else(|e| {
@@ -286,6 +286,9 @@ impl AppCore {
         if let Some(n) = self.view.notice.take() {
             self.view_dirty = true;
             if n.error {
+                if n.service_settings {
+                    self.view.refresh_service_status();
+                }
                 self.view.error = Some(n);
             } else {
                 self.view.toast = Some(n);

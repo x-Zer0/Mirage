@@ -42,16 +42,27 @@ impl TunSetup {
         let state = preparation().await?;
         let label = match state {
             Preparation::Ready => return self.progress(None).await,
+            Preparation::Rebind => {
+                return Err(setup_error(state.label()).with_service_settings());
+            }
             Preparation::Missing => "正在安装 TUN 辅助服务，等待管理员授权…",
             Preparation::Legacy => "正在升级旧版 TUN 辅助服务，等待管理员授权…",
             Preparation::Update => "正在更新 TUN 辅助服务…",
         };
         self.progress(Some(label)).await?;
-        let result = match state {
-            Preparation::Update => crate::cores::mihomo::service::update()
+        let result = if state == Preparation::Update {
+            crate::cores::mihomo::service::update()
                 .await
-                .map_err(at_setup),
-            _ => install_and_check(source.to_owned()).await,
+                .map_err(at_setup)
+        } else {
+            install_and_check(source.to_owned()).await.map_err(|e| {
+                if state == Preparation::Legacy {
+                    e.append("。旧版 TUN 辅助服务升级未完成")
+                        .with_service_settings()
+                } else {
+                    e
+                }
+            })
         };
         self.progress(None).await?;
         result
@@ -202,20 +213,30 @@ impl AppCore {
             let result = if enable {
                 setup.ensure(&source).await
             } else {
-                let title = if install {
-                    "安装 / 更新 TUN 辅助服务"
+                let (title, description) = if install {
+                    (
+                        "安装 / 更新 TUN 辅助服务",
+                        "确认后将通过 Windows 管理员授权，把辅助服务绑定到当前用户和 Mirage 目录。",
+                    )
                 } else {
-                    "卸载 TUN 辅助服务"
+                    (
+                        "卸载 TUN 辅助服务",
+                        "此操作需要 Windows 管理员授权，主界面继续以普通用户运行。",
+                    )
                 };
                 let answer = rfd::AsyncMessageDialog::new()
                     .set_title(title)
-                    .set_description("此操作需要 Windows 管理员授权，主界面继续以普通用户运行。")
+                    .set_description(description)
                     .set_buttons(rfd::MessageButtons::OkCancel)
                     .show()
                     .await;
                 if matches!(answer, rfd::MessageDialogResult::Ok) {
                     let _guard = MAINTENANCE.lock().await;
-                    manage(install, source).await
+                    if install {
+                        install_and_check(source).await
+                    } else {
+                        manage(false, source).await
+                    }
                 } else {
                     Err(AppError::new(AppErrorKind::Cancelled, SETUP, ""))
                 }
@@ -239,7 +260,7 @@ impl AppCore {
         self.view.service_busy = false;
         self.view_dirty = true;
         self.view.service_progress = None;
-        self.view.service_installed = service::installed();
+        self.view.refresh_service_status();
         if enable && generation != self.generation {
             return;
         }
@@ -260,11 +281,14 @@ impl AppCore {
                     }
                     self.refresh_scripts_view();
                 }
-                self.view.notice = Some(info_notice(if install {
-                    "TUN 辅助服务已安装 / 更新"
-                } else {
-                    "TUN 辅助服务已卸载"
-                }));
+                let summary = match (install, &self.view.runtime) {
+                    (false, _) => "TUN 辅助服务已卸载",
+                    (true, RuntimeStatus::Failed(_)) if self.view.tun_wanted => {
+                        "TUN 辅助服务已就绪，可以重新连接"
+                    }
+                    _ => "TUN 辅助服务已就绪",
+                };
+                self.view.notice = Some(info_notice(summary));
             }
             Err(e) if !enable && e.kind == AppErrorKind::Cancelled => {}
             Err(e) => {

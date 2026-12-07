@@ -2,6 +2,7 @@
 
 use crate::cores::mihomo::controller::ProxyGroupView;
 use crate::domain::model::{AccountStatus, EgressPolicy, ProviderAccount, RoutingMode};
+use crate::platform::windows::service::{self, Preparation};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -146,6 +147,7 @@ pub struct Notice {
     pub stage: String,
     pub text: String,
     pub retry: Option<Retry>,
+    pub service_settings: bool,
     /// Also raise a tray notification (for events the user must see even
     /// with the window hidden, §11.4).
     pub notify: bool,
@@ -161,6 +163,7 @@ impl Notice {
             stage,
             text,
             retry: None,
+            service_settings: false,
             notify: false,
         }
     }
@@ -177,7 +180,20 @@ impl Notice {
 
     pub fn from_error(e: &crate::domain::error::AppError) -> Self {
         tracing::warn!(error = %e, "operation failed");
-        Self::make(true, stage_label(e.stage).into(), e.user_message())
+        let mut notice = Self::make(true, stage_label(e.stage).into(), e.user_message());
+        if e.service_settings {
+            notice.service_settings = true;
+            notice.notify = true;
+            notice
+                .text
+                .push_str("。请在「设置 → 内核 → TUN 辅助服务」中点击「安装 / 更新」。");
+        }
+        notice
+    }
+
+    pub fn with_context(mut self, context: &str) -> Self {
+        self.text = format!("{context}：{}", self.text);
+        self
     }
 
     pub fn with_retry(mut self, retry: Retry) -> Self {
@@ -332,6 +348,7 @@ pub struct AppStateView {
     pub tun_wanted: bool,
     pub tun_active: bool,
     pub service_installed: bool,
+    pub service_preparation: Option<Preparation>,
     pub service_busy: bool,
     pub service_progress: Option<&'static str>,
     pub connectivity: Connectivity,
@@ -376,6 +393,22 @@ pub struct AppStateView {
     pub geo_updating: bool,
     /// A diagnostics bundle is being collected or saved (§18).
     pub exporting: bool,
+}
+
+impl AppStateView {
+    pub(super) fn refresh_service_status(&mut self) {
+        match service::preparation() {
+            Ok(state) => {
+                self.service_preparation = Some(state);
+                self.service_installed = state != Preparation::Missing;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read TUN service status");
+                self.service_preparation = None;
+                self.service_installed = service::installed();
+            }
+        }
+    }
 }
 
 pub fn status_text(status: &RuntimeStatus) -> String {

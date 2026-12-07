@@ -97,6 +97,9 @@ export component SettingsPage inherits VerticalLayout {
     // copies: a save normalizes the input, a failed hot reload restores it.
     in property <int> saved-revision;
     in property <bool> service-installed;
+    in property <string> service-status;
+    in property <bool> service-attention;
+    in-out property <bool> reveal-service;
     in property <bool> service-busy;
     in property <bool> tun-active;
     callback manage-service(bool);
@@ -153,9 +156,19 @@ export component SettingsPage inherits VerticalLayout {
     min-width: 0px;
     spacing: 0px;
 
-    PageViewport {
+    Timer {
+        interval: 0ms;
+        running: root.reveal-service;
+        triggered => {
+            root.reveal-service = false;
+            viewport.scroll-to-y(service-row.absolute-position.y - sections.absolute-position.y);
+            manage-button.focus();
+        }
+    }
+
+    viewport := PageViewport {
         vertical-stretch: 1;
-        VerticalLayout {
+        sections := VerticalLayout {
             spacing: 20px;
             padding-bottom: 16px;
 
@@ -299,12 +312,13 @@ export component SettingsPage inherits VerticalLayout {
                     Text { text: root.core-version; color: Theme.text-muted; vertical-alignment: center; }
                 }
                 Divider { }
-                SettingRow {
+                service-row := SettingRow {
                     title: "TUN 辅助服务";
-                    description: root.service-installed ? "已安装" : "未安装";
-                    description-color: root.service-installed ? Theme.ok : Theme.text-muted;
+                    description: root.service-status;
+                    description-color: root.service-attention ? Theme.warn
+                        : root.service-installed ? Theme.ok : Theme.text-muted;
                     help-text: "安装、更新和卸载需要管理员授权。TUN 开关会重启内核；更改服务前请关闭 TUN。";
-                    Button {
+                    manage-button := Button {
                         text: root.service-busy ? "正在处理…" : "安装 / 更新";
                         enabled: !root.busy && !root.tun-active;
                         clicked => { root.manage-service(true); }

@@ -55,6 +55,8 @@ export component MainWindow inherits Window {
     in-out property <bool> tun-wanted;
     in property <bool> tun-active;
     in property <bool> service-installed;
+    in property <string> service-status;
+    in property <bool> service-attention;
     in property <bool> service-busy;
     in property <string> connectivity-text;
     in property <int> connectivity-level;
@@ -73,6 +75,8 @@ export component MainWindow inherits Window {
     in property <string> error-stage;
     in property <string> error-text;
     in property <bool> error-retry;
+    in property <bool> error-service-settings;
+    private property <bool> reveal-service;
     in property <[AccountRow]> accounts;
     in property <string> revealed-account-id;
     in property <string> revealed-account-name;
@@ -313,6 +317,11 @@ export component MainWindow inherits Window {
                 stage: root.error-stage;
                 text: root.error-text;
                 can-retry: root.error-retry;
+                show-service-settings: root.error-service-settings;
+                open-service-settings => {
+                    root.page = 4;
+                    root.reveal-service = true;
+                }
                 retry => { root.retry-error(); }
                 dismiss => { root.dismiss-error(); }
             }
@@ -478,6 +487,9 @@ export component MainWindow inherits Window {
                 saved-unified-delay: root.settings-unified-delay;
                 saved-revision: root.settings-revision;
                 service-installed: root.service-installed;
+                service-status: root.service-status;
+                service-attention: root.service-attention;
+                reveal-service <=> root.reveal-service;
                 service-busy: root.service-busy;
                 tun-active: root.tun-active;
                 manage-service(install) => { root.manage-service(install); }

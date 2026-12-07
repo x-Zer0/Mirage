@@ -90,6 +90,7 @@ pub struct AppError {
     pub stage: &'static str,
     /// Stable source identity for attributing a script failure in the UI.
     pub script_id: Option<String>,
+    pub service_settings: bool,
     detail: String,
 }
 
@@ -99,6 +100,7 @@ impl AppError {
             kind,
             stage,
             script_id: None,
+            service_settings: kind == AppErrorKind::ServiceIncompatible,
             detail: redact_text(detail.as_ref()).into_owned(),
         }
     }
@@ -113,6 +115,11 @@ impl AppError {
 
     pub fn with_script(mut self, id: impl Into<String>) -> Self {
         self.script_id = Some(id.into());
+        self
+    }
+
+    pub fn with_service_settings(mut self) -> Self {
+        self.service_settings = true;
         self
     }
 

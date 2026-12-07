@@ -136,7 +136,7 @@ docs/              设计、开发说明与验收记录
 pwsh -File scripts/package.ps1
 ```
 
-首次本地打包且未配置发布密钥时，脚本会生成当前 Windows 用户专用的签名密钥，安装版、便携 ZIP 和 SHA256 校验文件输出到 `dist/local/`。制作正式包时使用 `pwsh -File scripts/package.ps1 -RequireReleaseKey`，产物输出到 `dist/`。工具配置、发布密钥和第三方许可见[打包文档](docs/packaging.md)及[许可声明](packaging/THIRD-PARTY-NOTICES.txt)。
+安装版、便携 ZIP 和 SHA256 校验文件统一输出到 `dist/`。首次本地打包且未配置发布密钥时，脚本会生成当前 Windows 用户专用的签名密钥。制作正式包时使用 `pwsh -File scripts/package.ps1 -RequireReleaseKey`。工具配置、发布密钥和第三方许可见[打包文档](docs/packaging.md)及[许可声明](packaging/THIRD-PARTY-NOTICES.txt)。
 
 GitHub Actions 的检查、手动打包与标签自动发布流程见 [构建与发布说明](docs/github-actions.md)。
 

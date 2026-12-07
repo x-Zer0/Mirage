@@ -202,10 +202,12 @@ pub async fn update() -> AppResult<()> {
             if let Some(reason) = service::update_failure().map_err(error)? {
                 return Err(error(reason));
             }
-            if service::preparation().map_err(error)? == service::Preparation::Ready
-                && check().await.is_ok()
-            {
-                return Ok(());
+            match service::preparation().map_err(error)? {
+                service::Preparation::Rebind => {
+                    return Err(error(service::Preparation::Rebind.label()).with_service_settings());
+                }
+                service::Preparation::Ready if check().await.is_ok() => return Ok(()),
+                _ => {}
             }
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
@@ -271,6 +273,7 @@ async fn connect(purpose: Purpose) -> AppResult<(NamedPipeClient, service::Prepa
     };
     if (state == Preparation::Ready && protocol != PROTOCOL_VERSION && purpose != Purpose::Cleanup)
         || (state != Preparation::Ready && purpose == Purpose::Core)
+        || (state == Preparation::Legacy && purpose == Purpose::Update)
     {
         return Err(AppError::new(
             AppErrorKind::ServiceIncompatible,

@@ -212,8 +212,7 @@ try {
         $fileSigner = Resolve-FileSigner $directory $RequireReleaseKey.IsPresent
         $SigningKeyFile = $fileSigner.Path
         if ($fileSigner.Local) {
-            $output = Join-Path $output 'local'
-            Write-Warning "Using local TUN signing key ($SigningKeyFile). Local distribution directory: $output"
+            Write-Warning "Using local TUN signing key ($SigningKeyFile)."
         }
     }
     $signer = Open-UpdateSigningKey $encodedKey $SigningKeyFile

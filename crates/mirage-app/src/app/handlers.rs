@@ -87,8 +87,7 @@ impl AppCore {
                     self.view.service_progress = label;
                     self.view_dirty = true;
                     if label.is_none() {
-                        self.view.service_installed =
-                            crate::platform::windows::service::installed();
+                        self.view.refresh_service_status();
                     }
                 }
                 let _ = reply.send(current);

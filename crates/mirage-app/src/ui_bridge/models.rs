@@ -11,6 +11,7 @@ use crate::cores::mihomo::controller::{
     DelayOutcome, GLOBAL_GROUP, NodeTestState, NodeView, ProxyGroupView,
 };
 use crate::domain::model::{EgressPolicy, RoutingMode};
+use crate::platform::windows::service::Preparation;
 use slint::{Image, Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use std::{
@@ -132,8 +133,7 @@ fn apply_runtime(w: &MainWindow, s: &AppStateView) {
         w.set_tun_wanted(s.tun_wanted);
     }
     w.set_tun_active(s.tun_active);
-    w.set_service_installed(s.service_installed);
-    w.set_service_busy(s.service_busy);
+    apply_service(w, s);
     let (text, level) = connectivity_text(s);
     w.set_connectivity_text(text.into());
     w.set_connectivity_level(level);
@@ -150,6 +150,25 @@ fn apply_runtime(w: &MainWindow, s: &AppStateView) {
     w.set_error_stage(error.map(|e| e.stage.clone()).unwrap_or_default().into());
     w.set_error_text(error.map(|e| e.text.clone()).unwrap_or_default().into());
     w.set_error_retry(error.is_some_and(|e| e.retry.is_some()));
+    w.set_error_service_settings(error.is_some_and(|e| e.service_settings));
+}
+
+fn apply_service(w: &MainWindow, s: &AppStateView) {
+    let (status, attention) = match s.service_preparation {
+        // The authenticated running service can disagree with the registered revision.
+        Some(Preparation::Ready) if s.error.as_ref().is_some_and(|e| e.service_settings) => {
+            ("已安装，需检查服务兼容性", true)
+        }
+        Some(state) => (
+            state.label(),
+            !matches!(state, Preparation::Missing | Preparation::Ready),
+        ),
+        None => ("无法读取服务状态", true),
+    };
+    w.set_service_installed(s.service_installed);
+    w.set_service_status(status.into());
+    w.set_service_attention(attention);
+    w.set_service_busy(s.service_busy);
 }
 
 fn apply_profiles(

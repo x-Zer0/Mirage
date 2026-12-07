@@ -7,7 +7,8 @@ use super::{
 use std::{io, path::Path};
 use windows::{
     Win32::{
-        Foundation::CloseHandle,
+        Foundation::{CloseHandle, HLOCAL, LocalFree},
+        Security::{Authorization::ConvertStringSidToSidW, PSID},
         System::{
             Services::*,
             Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
@@ -160,12 +161,27 @@ pub fn run_elevated(exe: &Path, args: &str) -> io::Result<u32> {
 /// An installed service belongs to one user and one application path.
 fn matches_client() -> io::Result<bool> {
     let client = registry::read_string(Root::LocalMachine, REGISTRY_KEY, "ClientExe")?;
-    let sid = registry::read_string(Root::LocalMachine, REGISTRY_KEY, "UserSid")?;
     let current = std::fs::canonicalize(std::env::current_exe()?)?;
     Ok(
         client.is_some_and(|p| p.eq_ignore_ascii_case(&current.to_string_lossy()))
-            && sid.as_deref() == Some(token::current_user_sid()?.as_str()),
+            && matches_user()?,
     )
+}
+
+fn matches_user() -> io::Result<bool> {
+    let sid = registry::read_string(Root::LocalMachine, REGISTRY_KEY, "UserSid")?
+        .ok_or_else(|| io::Error::other("缺少已注册 TUN 服务的用户 SID"))?;
+    if sid == token::current_user_sid()? {
+        return Ok(true);
+    }
+    let mut parsed = PSID::default();
+    // SAFETY: conversion allocates the SID and transfers ownership to us.
+    unsafe {
+        ConvertStringSidToSidW(PCWSTR(wide(&sid).as_ptr()), &mut parsed)
+            .map_err(io::Error::other)?;
+        let _ = LocalFree(Some(HLOCAL(parsed.0)));
+    }
+    Ok(false)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,17 +190,38 @@ pub enum Preparation {
     Missing,
     Legacy,
     Update,
+    Rebind,
+}
+
+impl Preparation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "已安装",
+            Self::Missing => "未安装",
+            Self::Legacy => "旧版服务需更新一次，更新时需要管理员授权",
+            Self::Update => "有可用更新，连接 TUN 时会自动更新",
+            Self::Rebind => "服务绑定到其他用户或 Mirage 目录，确认归属后可重新绑定",
+        }
+    }
 }
 
 /// Only the registered owner may initiate an unattended update.
 pub fn preparation() -> io::Result<Preparation> {
-    if !registered()? {
-        return Ok(Preparation::Missing);
+    match registered() {
+        Ok(false) => return Ok(Preparation::Missing),
+        Ok(true) => {}
+        // The service DACL grants QUERY_STATUS only to its owner and admins.
+        // Confirm existence and a different recorded owner before offering rebind.
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && matches!(with_service(0, |_| matches_user()), Ok(false)) =>
+        {
+            return Ok(Preparation::Rebind);
+        }
+        Err(e) => return Err(e),
     }
     if !matches_client()? {
-        return Err(io::Error::other(
-            "此 TUN 服务绑定到其他用户或 Mirage 目录，请确认归属后手动重新绑定",
-        ));
+        return Ok(Preparation::Rebind);
     }
     let Some(revision) =
         registry::read_string(Root::LocalMachine, REGISTRY_KEY, "ComponentRevision")?

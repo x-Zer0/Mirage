@@ -6,6 +6,8 @@ export component ErrorBar inherits Rectangle {
     in property <string> stage;
     in property <string> text;
     in property <bool> can-retry;
+    in property <bool> show-service-settings;
+    callback open-service-settings();
     callback retry();
     callback dismiss();
 
@@ -41,6 +43,12 @@ export component ErrorBar inherits Rectangle {
                 color: Theme.danger;
                 wrap: word-wrap;
             }
+        }
+        if root.show-service-settings: Button {
+            text: "前往设置";
+            icon: @image-url("../../assets/icons/lucide/settings.svg");
+            colorize-icon: true;
+            clicked => { root.open-service-settings(); }
         }
         if root.can-retry: Button {
             text: "重试";
