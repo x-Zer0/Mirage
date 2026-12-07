@@ -86,18 +86,22 @@ fn main() -> anyhow::Result<()> {
         // Fresh queue, cannot be full.
         let _ = core.sender().try_send(app::Command::ImportLocalFile(path));
     }
-    let ui = ui_bridge::Ui::build(&layout, VERSION, &core, autostart).context("build UI")?;
+    let ui = match ui_bridge::Ui::build(&layout, VERSION, &core, autostart) {
+        Ok(ui) => ui,
+        Err(e) => {
+            core.shutdown();
+            return Err(e).context("build UI");
+        }
+    };
     instance.on_activate(ui.activator(core.sender()));
-    instance.on_quit(|| {
-        let _ = slint::quit_event_loop();
-    });
+    instance.on_quit(ui.quit_request());
 
-    slint::run_event_loop_until_quit().context("run event loop")?;
+    let result = slint::run_event_loop_until_quit();
 
     tracing::info!("event loop finished, shutting down");
     drop(ui);
     core.shutdown();
-    Ok(())
+    result.context("run event loop")
 }
 
 /// `--import <file>`: import a local config on start (used by file associations later).

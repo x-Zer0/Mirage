@@ -19,6 +19,14 @@ const BACKOFF: [Duration; 3] = [
 /// A core that ran this long counts as stable; its exit starts a fresh budget.
 const STABLE_RUN: Duration = Duration::from_secs(60);
 
+#[derive(Default, PartialEq, Eq)]
+pub(super) enum AfterProxyRestore {
+    #[default]
+    Release,
+    Disconnect,
+    ApplyPreference,
+}
+
 impl AppCore {
     pub(super) fn watch_exit(&self, running: &runtime::Running) {
         let mut exit = running.process.exit_watch();
@@ -122,7 +130,6 @@ impl AppCore {
         self.view.connected_seconds = 0;
         self.update_tun_state(false);
         self.restart_attempts = 0;
-        self.release_sysproxy();
         let e = AppError::new(AppErrorKind::CoreExited, STAGE, detail);
         tracing::error!(error = %e, "core restart limit reached");
         // Short status; the exit code and log tail stay in the log.
@@ -131,15 +138,18 @@ impl AppCore {
             "",
             "系统",
             "失败",
-            "多次重启失败，已停止重试并恢复系统网络设置",
+            "多次重启失败，已停止重试",
         );
         self.view.runtime = RuntimeStatus::Failed("内核多次意外退出".into());
         self.refresh_scripts_view();
+        if !self.release_sysproxy() {
+            return;
+        }
         self.view.notice = Some(
             error_notice(&AppError::new(
                 AppErrorKind::CoreExited,
                 STAGE,
-                "代理内核已停止，已恢复系统网络设置",
+                "代理内核已停止，已结束系统代理接管",
             ))
             .with_retry(Retry::Connect)
             .notifying(),
@@ -149,10 +159,17 @@ impl AppCore {
     /// After the core became ready: point the system proxy at it if wanted
     /// and not already ours (a restart keeps the earlier transaction).
     pub(super) fn ensure_sysproxy(&mut self) -> bool {
+        if self.view.system_proxy_restore_failed {
+            return false;
+        }
         if !self.view.system_proxy_wanted {
             return true;
         }
-        let ours = match sysproxy::still_ours(&self.layout) {
+        let port = self
+            .running
+            .as_ref()
+            .map_or(self.view.mixed_port, |r| r.mixed_port);
+        let ours = match sysproxy::still_ours_at(&self.layout, port) {
             Ok(ours) => ours,
             Err(e) => {
                 if !self.sysproxy_check_pending {
@@ -165,15 +182,15 @@ impl AppCore {
         };
         self.sysproxy_check_pending = false;
         if !ours {
-            // The running core's port: a port edited during a start applies next time.
-            let port = self
-                .running
-                .as_ref()
-                .map_or(self.view.mixed_port, |r| r.mixed_port);
+            // Check the previous endpoint before creating a new recovery journal.
+            if self.owned_proxy_port.is_some() && !self.release_sysproxy() {
+                return false;
+            }
             if let Err(e) = sysproxy::enable(&self.layout, port, &self.settings.bypass) {
                 self.record_operation("系统代理", "", "系统", "失败", &e.user_message());
                 self.view.notice = Some(error_notice(&e));
-                self.view.system_proxy_active = false;
+                // A failed read-back can follow a successful WinINet write.
+                self.release_sysproxy();
                 return false;
             }
         }
@@ -181,13 +198,18 @@ impl AppCore {
             self.record_operation("系统代理", "", "系统", "成功", "已开启");
         }
         self.view.system_proxy_active = true;
+        self.owned_proxy_port = Some(port);
         true
     }
 
     /// Restores the system proxy if we still own it (close flow of §11.3).
     pub(super) fn release_sysproxy(&mut self) -> bool {
+        self.try_release_sysproxy(true)
+    }
+
+    fn try_release_sysproxy(&mut self, report: bool) -> bool {
         self.sysproxy_check_pending = false;
-        match sysproxy::restore(&self.layout) {
+        match sysproxy::restore_from_port(&self.layout, self.owned_proxy_port) {
             Ok(outcome) => {
                 if let Some(text) = outcome.notice() {
                     self.view.notice = Some(info_notice(text));
@@ -198,24 +220,91 @@ impl AppCore {
                 }
             }
             Err(e) => {
-                self.record_operation("恢复系统代理", "", "系统", "失败", &e.user_message());
-                self.view.notice = Some(error_notice(&e));
+                if report || !self.view.system_proxy_restore_failed {
+                    self.report_proxy_restore_error(e);
+                }
                 return false;
             }
         }
         self.view.system_proxy_active = false;
+        self.owned_proxy_port = None;
+        if self.view.system_proxy_restore_failed {
+            self.view.system_proxy_restore_failed = false;
+            self.view_dirty = true;
+            if self
+                .view
+                .error
+                .as_ref()
+                .is_some_and(|n| n.retry == Some(Retry::RestoreSystemProxy))
+            {
+                self.view.error = None;
+            }
+            if self
+                .view
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.retry == Some(Retry::RestoreSystemProxy))
+            {
+                self.view.notice = None;
+            }
+        }
+        true
+    }
+
+    pub(super) fn report_proxy_restore_error(&mut self, e: AppError) {
+        self.view.system_proxy_restore_failed = true;
+        self.view_dirty = true;
+        self.record_operation("恢复系统代理", "", "系统", "失败", &e.user_message());
+        let hint = match self.owned_proxy_port {
+            Some(port) => {
+                format!("。Windows 仍可能使用 127.0.0.1:{port}，请重试或检查系统代理设置。")
+            }
+            None => "。未能确认 Windows 已停止使用 Mirage 代理，请重试或检查系统代理设置。".into(),
+        };
+        self.view.notice = Some(
+            error_notice(&e.append(&hint))
+                .with_retry(Retry::RestoreSystemProxy)
+                .notifying(),
+        );
+    }
+
+    pub(super) fn retry_sysproxy_restore(&mut self, report: bool) {
+        if !self.view.system_proxy_restore_failed || !self.try_release_sysproxy(report) {
+            return;
+        }
+        match std::mem::take(&mut self.after_proxy_restore) {
+            AfterProxyRestore::Disconnect => self.finish_disconnect(),
+            AfterProxyRestore::ApplyPreference if self.view.runtime.is_up() => {
+                self.ensure_sysproxy();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn release_for_restart(&mut self) -> bool {
+        if self.after_proxy_restore == AfterProxyRestore::Disconnect {
+            return false;
+        }
+        if !self.release_sysproxy() {
+            self.after_proxy_restore = AfterProxyRestore::ApplyPreference;
+            return false;
+        }
+        self.after_proxy_restore = AfterProxyRestore::Release;
         true
     }
 
     pub(super) fn set_system_proxy(&mut self, on: bool) {
         let previous = std::mem::replace(&mut self.settings.system_proxy, on);
-        if let Err(e) = self.save_settings_file() {
-            self.settings.system_proxy = previous;
+        let saved = self.save_settings_file();
+        if let Err(e) = &saved {
             self.record_operation("修改系统代理设置", "", "手动", "失败", &e.user_message());
-            self.view.notice = Some(error_notice(&e));
-            return;
+            self.view.notice = Some(error_notice(e));
+            if on {
+                self.settings.system_proxy = previous;
+                return;
+            }
         }
-        if previous != on {
+        if previous != on && saved.is_ok() {
             self.record_operation(
                 "修改系统代理设置",
                 "",
@@ -224,11 +313,23 @@ impl AppCore {
                 if on {
                     "已启用，连接后接管系统代理"
                 } else {
-                    "已停用"
+                    "已保存关闭偏好"
                 },
             );
         }
         self.view.system_proxy_wanted = on;
+        self.view_dirty = true;
+        if self.view.system_proxy_restore_failed {
+            if self.after_proxy_restore != AfterProxyRestore::Disconnect {
+                self.after_proxy_restore = if on {
+                    AfterProxyRestore::ApplyPreference
+                } else {
+                    AfterProxyRestore::Release
+                };
+            }
+            self.retry_sysproxy_restore(true);
+            return;
+        }
         if !on {
             // Also while Restarting: the proxy may still point at the dead port.
             self.release_sysproxy();
@@ -241,6 +342,10 @@ impl AppCore {
     /// respected: the journal is dropped and nothing is re-applied until the
     /// user turns the switch on again or reconnects.
     pub(super) fn watch_sysproxy(&mut self) {
+        if self.view.system_proxy_restore_failed {
+            self.retry_sysproxy_restore(false);
+            return;
+        }
         if !self.view.system_proxy_active {
             if self.sysproxy_check_pending && self.view.runtime.is_up() {
                 self.ensure_sysproxy();
@@ -251,7 +356,9 @@ impl AppCore {
             Ok(true) => {}
             Ok(false) => {
                 tracing::warn!("system proxy changed by another program");
-                sysproxy::forget(&self.layout);
+                if !self.release_sysproxy() {
+                    return;
+                }
                 self.record_operation("系统代理", "", "系统", "成功", "检测到外部修改，已停止接管");
                 self.view.system_proxy_active = false;
                 self.view.system_proxy_wanted = false;

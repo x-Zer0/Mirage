@@ -28,6 +28,32 @@ fn wire_connection(window: &MainWindow, commands: &Commands) {
     let c = commands.clone();
     window.on_set_system_proxy(move |on| send(&c, Command::SetSystemProxy(on)));
     let c = commands.clone();
+    window.on_retry_system_proxy_restore(move || send(&c, Command::RetrySystemProxyRestore));
+    let w = window.as_weak();
+    window.on_open_proxy_settings(move || {
+        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        use windows::core::{PCWSTR, w};
+
+        // SAFETY: the fixed URI and verb are static, null pointers omit optional arguments.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("ms-settings:network-proxy"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result.0 as isize) <= 32
+            && let Some(w) = w.upgrade()
+        {
+            w.invoke_show_toast(
+                "无法打开代理设置，请在 Windows 设置中进入“网络和 Internet → 代理”。".into(),
+            );
+        }
+    });
+    let c = commands.clone();
     window.on_set_tun(move |on| send(&c, Command::SetTun(on)));
     let c = commands.clone();
     window.on_manage_service(move |install| send(&c, Command::ManageService(install)));

@@ -128,6 +128,7 @@ impl AccountView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retry {
     Connect,
+    RestoreSystemProxy,
     UpdateProfile(String),
     RevalidateAccount(String),
 }
@@ -324,6 +325,7 @@ pub struct AppStateView {
     pub system_proxy_wanted: bool,
     /// The system proxy currently points at the core (journal says so).
     pub system_proxy_active: bool,
+    pub system_proxy_restore_failed: bool,
     pub tun_wanted: bool,
     pub tun_active: bool,
     pub service_installed: bool,

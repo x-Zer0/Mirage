@@ -61,8 +61,10 @@ impl CoreHandle {
 
     /// Stops the core (if running) and waits for the runtime thread.
     pub fn shutdown(self) {
-        // A closed channel means the actor already stopped; nothing left to do.
-        let _ = self.tx.blocking_send(Command::Quit);
+        // A failed event loop has no UI to handle a refusal. Use the same
+        // best-effort cleanup as logoff. A confirmed UI exit already closed rx.
+        let (reply, _) = std::sync::mpsc::channel();
+        let _ = self.tx.blocking_send(Command::SessionEnding(reply));
         if self.thread.join().is_err() {
             tracing::error!("app runtime thread panicked");
         }
@@ -72,7 +74,10 @@ impl CoreHandle {
 static RUNTIME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
 
 /// `startup_notice` carries the outcome of [`recovery::run`] to the UI.
-pub fn spawn(layout: Layout, startup_notice: Option<String>) -> std::io::Result<CoreHandle> {
+pub fn spawn(
+    layout: Layout,
+    startup_notice: crate::domain::error::AppResult<Option<String>>,
+) -> std::io::Result<CoreHandle> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("mirage-rt")
@@ -95,8 +100,15 @@ pub fn spawn(layout: Layout, startup_notice: Option<String>) -> std::io::Result<
         .name("mirage-core".into())
         .spawn(move || {
             let mut core = AppCore::new(layout, state_tx, settings);
-            if let Some(text) = startup_notice {
-                core.view.notice = Some(Notice::error(text).with_stage("启动恢复"));
+            match startup_notice {
+                Ok(Some(text)) => {
+                    core.view.notice = Some(Notice::error(text).with_stage("启动恢复"))
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    core.after_proxy_restore = super::supervise::AfterProxyRestore::ApplyPreference;
+                    core.report_proxy_restore_error(error);
+                }
             }
             runtime.block_on(core.run(rx));
             runtime.shutdown_timeout(Duration::from_secs(2));

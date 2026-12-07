@@ -120,11 +120,11 @@ fn apply_runtime(w: &MainWindow, s: &AppStateView, prev: Option<&AppStateView>) 
             .into(),
     );
     w.set_mixed_port(i32::from(s.mixed_port));
-    // M18: 只在值变化时写入，避免开关回弹
-    if prev.is_none_or(|p| p.system_proxy_wanted != s.system_proxy_wanted) {
+    if w.get_system_proxy_wanted() != s.system_proxy_wanted {
         w.set_system_proxy_wanted(s.system_proxy_wanted);
     }
     w.set_system_proxy_active(s.system_proxy_active);
+    w.set_system_proxy_restore_failed(s.system_proxy_restore_failed);
     if prev.is_none_or(|p| p.tun_wanted != s.tun_wanted) {
         w.set_tun_wanted(s.tun_wanted);
     }
@@ -353,6 +353,7 @@ fn update_node_rows(current: &ModelRc<NodeRow>, next: &ModelRc<NodeRow>) -> bool
 
 pub fn apply_tray(t: &AppTray, s: &AppStateView) {
     let state = match s.runtime {
+        _ if s.system_proxy_restore_failed => TrayState::Error,
         RuntimeStatus::Running | RuntimeStatus::Reloading => TrayState::Connected,
         RuntimeStatus::Restarting => TrayState::Restarting,
         RuntimeStatus::Failed(_) => TrayState::Error,
@@ -365,6 +366,7 @@ pub fn apply_tray(t: &AppTray, s: &AppStateView) {
     t.set_state_icon(tray_icon(&color, s.tun_active));
     let selected = s.profiles.iter().find(|p| p.selected);
     let detail = match &s.runtime {
+        _ if s.system_proxy_restore_failed => "系统代理恢复失败".into(),
         RuntimeStatus::Failed(reason) => reason.clone(),
         runtime if runtime.is_up() => {
             let mode = s.routing_mode.map_or("未知模式", RoutingMode::label);
@@ -394,6 +396,7 @@ pub fn apply_tray(t: &AppTray, s: &AppStateView) {
     };
     t.set_detail(detail.into());
     t.set_system_proxy(s.system_proxy_wanted);
+    t.set_system_proxy_restore_failed(s.system_proxy_restore_failed);
     t.set_tun_wanted(s.tun_wanted);
     t.set_running(s.runtime.is_up());
     t.set_busy(

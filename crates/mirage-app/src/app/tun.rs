@@ -39,6 +39,9 @@ impl AppCore {
             self.manage_service(true, true);
             return;
         }
+        if self.running.is_some() && !self.release_for_restart() {
+            return;
+        }
         self.view.tun_wanted = on;
         self.refresh_scripts_view();
         self.settings.tun_enabled = on;
@@ -57,7 +60,6 @@ impl AppCore {
             },
         );
         if let Some(previous) = self.running.take() {
-            self.release_sysproxy();
             self.view.groups.clear();
             self.connection_source = "修改 TUN";
             self.start_after(Some(previous));

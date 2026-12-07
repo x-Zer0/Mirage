@@ -38,6 +38,7 @@ impl AppCore {
             Command::SelectNode { group, node } => self.select_node(group, node),
             Command::TestGroupDelay(group) => self.test_delay(group),
             Command::SetSystemProxy(on) => self.set_system_proxy(on),
+            Command::RetrySystemProxyRestore => self.retry_sysproxy_restore(true),
             Command::SetTun(on) => self.set_tun(on),
             Command::ManageService(install) => self.manage_service(install, false),
             Command::CheckConnectivity => self.check_connectivity(),
@@ -74,7 +75,7 @@ impl AppCore {
             Command::ExportDiagnostics => self.export_diagnostics(),
             Command::SetLiveSink(sink) => self.live.set_sink(sink),
             // Both end the actor loop before reaching here (app::AppCore::run).
-            Command::SessionEnding(_) | Command::Quit => {}
+            Command::SessionEnding(_) | Command::Quit(_) => {}
         }
     }
 

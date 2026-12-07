@@ -51,6 +51,7 @@ export component MainWindow inherits Window {
     in property <int> mixed-port;
     in-out property <bool> system-proxy-wanted;
     in property <bool> system-proxy-active;
+    in property <bool> system-proxy-restore-failed;
     in-out property <bool> tun-wanted;
     in property <bool> tun-active;
     in property <bool> service-installed;
@@ -235,6 +236,8 @@ export component MainWindow inherits Window {
     callback test-delay(string);
     callback sort-nodes(bool);
     callback set-system-proxy(bool);
+    callback open-proxy-settings();
+    callback retry-system-proxy-restore();
     callback set-tun(bool);
     callback set-routing-mode(int);
     callback check-connectivity();
@@ -326,6 +329,7 @@ export component MainWindow inherits Window {
                     core-version: root.core-version;
                     system-proxy-wanted <=> root.system-proxy-wanted;
                     system-proxy-active: root.system-proxy-active;
+                    system-proxy-restore-failed: root.system-proxy-restore-failed;
                     tun-wanted <=> root.tun-wanted;
                     tun-active: root.tun-active;
                     service-installed: root.service-installed;
@@ -343,6 +347,8 @@ export component MainWindow inherits Window {
                     connect => { root.connect(); }
                     disconnect => { root.disconnect(); }
                     set-system-proxy(on) => { root.set-system-proxy(on); }
+                    open-proxy-settings => { root.open-proxy-settings(); }
+                    retry-system-proxy-restore => { root.retry-system-proxy-restore(); }
                     check-connectivity => { root.check-connectivity(); }
                     set-routing-mode(m) => { root.set-routing-mode(m); }
                 }
@@ -848,7 +854,8 @@ export component AppTray inherits SystemTrayIcon {
     in property <bool> running;
     in property <bool> busy;
     in property <int> routing-mode: -1;
-    in-out property <bool> system-proxy;
+    in property <bool> system-proxy;
+    in property <bool> system-proxy-restore-failed;
     in property <bool> tun-wanted;
 
     callback show-window();
@@ -881,8 +888,12 @@ export component AppTray inherits SystemTrayIcon {
         }
         MenuSeparator { }
         MenuItem {
-            title: root.system-proxy ? "✓ 系统代理" : "系统代理";
-            activated => { root.set-system-proxy(!root.system-proxy); }
+            title: root.system-proxy-restore-failed ? "系统代理恢复失败 · 查看"
+                : root.system-proxy ? "✓ 系统代理" : "系统代理";
+            activated => {
+                if root.system-proxy-restore-failed { root.show-window(); }
+                else { root.set-system-proxy(!root.system-proxy); }
+            }
         }
         MenuItem {
             title: root.tun-wanted ? "✓ TUN" : "TUN";

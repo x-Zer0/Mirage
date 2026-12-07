@@ -107,6 +107,8 @@ impl AppCore {
             connectivity_request: 0,
             connectivity_task: None,
             sysproxy_check_pending: false,
+            owned_proxy_port: None,
+            after_proxy_restore: Default::default(),
             settings,
             settings_load_error,
             ui_geometry_save_at: None,
@@ -159,15 +161,23 @@ impl AppCore {
         schedule.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut connection_clock = tokio::time::interval(CONNECTION_CLOCK);
         connection_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut ack = None;
-        loop {
+        let exit = loop {
             let geometry_save_at = self.ui_geometry_save_at;
             tokio::select! {
                 cmd = commands.recv() => match cmd {
-                    Some(Command::Quit) | None => break,
-                    Some(Command::SessionEnding(tx)) => {
-                        ack = Some(tx);
-                        break;
+                    Some(Command::Quit(reply)) => {
+                        if self.restore_before_exit().await {
+                            break Some(Command::Quit(reply));
+                        }
+                        if let Some(notice) = self.view.notice.as_mut() {
+                            notice.text.push_str("已取消退出，请在恢复系统代理后再次退出。");
+                        }
+                        self.publish();
+                        let _ = reply.send(false);
+                    }
+                    reason @ (Some(Command::SessionEnding(_)) | None) => {
+                        self.restore_before_exit().await;
+                        break reason;
                     }
                     Some(cmd) => self.handle(cmd),
                 },
@@ -188,15 +198,29 @@ impl AppCore {
             self.resume_script_refresh();
             self.sync_live_streams();
             self.publish();
-        }
+        };
         self.shutdown_cleanup().await;
-        if let Some(ack) = ack {
-            let _ = ack.send(());
+        match exit {
+            Some(Command::Quit(reply)) => {
+                let _ = reply.send(true);
+            }
+            Some(Command::SessionEnding(reply)) => {
+                let _ = reply.send(());
+            }
+            _ => {}
         }
         tracing::debug!("app core stopped");
     }
 
-    /// Quit and logoff path: system proxy first, then the core (§11.4, §11.5).
+    async fn restore_before_exit(&mut self) -> bool {
+        if self.release_sysproxy() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.release_sysproxy()
+    }
+
+    /// The exit request has already attempted to restore the system proxy.
     async fn shutdown_cleanup(&mut self) {
         self.flush_ui_geometry();
         self.reset_delay_tests();
@@ -212,7 +236,6 @@ impl AppCore {
         if let Err(e) = self.save_settings_file() {
             tracing::warn!(error = %e, "save session state failed");
         }
-        self.release_sysproxy();
         self.interrupt_update_logs();
         if let Some(running) = self.running.take() {
             runtime::stop(running, &self.layout).await;

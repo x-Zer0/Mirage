@@ -269,7 +269,6 @@ impl AppCore {
             Ok(running) => self.on_started(generation, Ok(running)),
             Err(error) => {
                 self.cancel_queued_revision();
-                self.release_sysproxy();
                 self.update_tun_state(false);
                 self.connected_since = None;
                 self.view.connected_seconds = 0;
@@ -285,6 +284,7 @@ impl AppCore {
                     error.user_message()
                 )));
                 self.refresh_scripts_view();
+                self.release_sysproxy();
             }
         }
     }

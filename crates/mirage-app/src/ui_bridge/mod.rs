@@ -84,6 +84,13 @@ impl Ui {
             }
         }
     }
+
+    pub fn quit_request(&self) -> impl Fn() + Send + 'static {
+        let tray = self.tray.as_weak();
+        move || {
+            let _ = tray.upgrade_in_event_loop(|t| t.invoke_quit_app());
+        }
+    }
 }
 
 /// UI-thread state shared by the forwarding and close callbacks.
@@ -98,6 +105,7 @@ struct Shared {
     final_rules_revision: u64,
     close_to_tray: bool,
     close_hint_shown: bool,
+    quit_pending: bool,
 }
 
 fn send(commands: &mpsc::Sender<Command>, cmd: Command) {

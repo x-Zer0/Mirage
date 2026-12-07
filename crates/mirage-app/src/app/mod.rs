@@ -79,6 +79,8 @@ struct AppCore {
     settings: SettingsFile,
     /// An ownership read failed before we could enable the system proxy.
     sysproxy_check_pending: bool,
+    owned_proxy_port: Option<u16>,
+    after_proxy_restore: supervise::AfterProxyRestore,
     settings_load_error: Option<AppError>,
     /// Pending UI geometry save, deferred until resizing settles.
     ui_geometry_save_at: Option<tokio::time::Instant>,

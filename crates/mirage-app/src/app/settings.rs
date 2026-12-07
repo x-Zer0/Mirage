@@ -128,8 +128,15 @@ impl AppCore {
         let autostart_changed = input.autostart != self.settings.autostart;
         let overlay_changed =
             input.ipv6 != self.settings.ipv6 || input.unified_delay != self.settings.unified_delay;
+        let restart = listener_changed && self.view.runtime.is_up();
+        if restart && !self.release_for_restart() {
+            return;
+        }
 
         if let Err(e) = self.store_settings(&input, parsed) {
+            if restart {
+                self.ensure_sysproxy();
+            }
             self.record_operation("保存设置", "", "手动", "失败", &e.user_message());
             self.view.notice = Some(error_notice(&e));
             return;
@@ -188,7 +195,6 @@ impl AppCore {
         }
         if listener_changed && self.view.runtime.is_up() {
             // Reuse the port-change restart for a new listener scope.
-            self.release_sysproxy();
             if let Some(previous) = self.running.take() {
                 self.view.groups.clear();
                 self.connection_source = "修改代理监听";
@@ -198,7 +204,7 @@ impl AppCore {
             return;
         }
         if bypass_changed && self.view.system_proxy_active {
-            if self.release_sysproxy() && self.ensure_sysproxy() {
+            if self.release_for_restart() && self.ensure_sysproxy() {
                 self.view.notice = Some(info_notice("设置已保存，系统代理例外列表已更新"));
             }
         } else {
@@ -475,6 +481,7 @@ impl AppCore {
             return;
         };
         let cmd = match retry {
+            Retry::RestoreSystemProxy => Command::RetrySystemProxyRestore,
             Retry::Connect => {
                 if self.view.runtime != RuntimeStatus::Stopped
                     && !matches!(self.view.runtime, RuntimeStatus::Failed(_))

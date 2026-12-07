@@ -45,6 +45,7 @@ pub enum Command {
     },
     TestGroupDelay(String),
     SetSystemProxy(bool),
+    RetrySystemProxyRestore,
     SetTun(bool),
     ManageService(bool),
     CheckConnectivity,
@@ -102,7 +103,8 @@ pub enum Command {
     SetLiveSink(std::sync::Arc<dyn super::live::LiveSink>),
     /// Logoff/shutdown: clean up now and acknowledge when done (§11.5).
     SessionEnding(std::sync::mpsc::Sender<()>),
-    Quit,
+    /// Normal exit is confirmed only after restoring the proxy and stopping the core.
+    Quit(tokio::sync::oneshot::Sender<bool>),
 }
 
 pub(super) enum Internal {

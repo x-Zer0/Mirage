@@ -2,33 +2,30 @@
 //! app core exist, so it never depends on a window-close callback having run.
 
 use super::sysproxy::{self, Restore};
+use crate::domain::error::AppResult;
 use crate::platform::windows::process;
 use crate::storage::journal;
 use crate::storage::layout::Layout;
 
 /// Undoes what a previous run left behind. Returns a notice for the user, if any.
-pub fn run(layout: &Layout) -> Option<String> {
+pub fn run(layout: &Layout) -> AppResult<Option<String>> {
     let notice = restore_sysproxy(layout);
     let tun_notice = recover_tun(layout);
     kill_leftover_core(layout);
     clean_check_dir(layout);
     super::runtime::remove_run_config(layout);
-    tun_notice.or(notice)
+    Ok(tun_notice.or(notice?))
 }
 
-fn restore_sysproxy(layout: &Layout) -> Option<String> {
-    match sysproxy::restore(layout) {
-        Ok(Restore::Restored) => {
+fn restore_sysproxy(layout: &Layout) -> AppResult<Option<String>> {
+    Ok(match sysproxy::restore(layout)? {
+        Restore::Restored => {
             tracing::warn!("restored system proxy left by an abnormal exit");
             Some("上次未正常退出，已还原系统代理设置".into())
         }
-        Ok(Restore::KeptExternal) => Restore::KeptExternal.notice().map(Into::into),
-        Ok(Restore::Nothing) => None,
-        Err(e) => {
-            tracing::error!(error = %e, "system proxy recovery failed");
-            Some(e.user_message())
-        }
-    }
+        Restore::KeptExternal => Restore::KeptExternal.notice().map(Into::into),
+        Restore::Nothing => None,
+    })
 }
 
 /// Ends a core from an earlier run only if PID, creation time and image path

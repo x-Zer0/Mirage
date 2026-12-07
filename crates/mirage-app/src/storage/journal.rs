@@ -58,8 +58,16 @@ pub fn load_sysproxy(layout: &Layout) -> AppResult<Option<SysProxyJournal>> {
     meta::load_optional(&sysproxy_path(layout), STAGE)
 }
 
-pub fn save_sysproxy(layout: &Layout, journal: &mut SysProxyJournal) -> AppResult<()> {
+pub fn save_sysproxy(layout: &Layout, journal: &SysProxyJournal) -> AppResult<()> {
     meta::save(&sysproxy_path(layout), journal, STAGE)
+}
+
+pub fn remove_sysproxy(layout: &Layout) -> AppResult<()> {
+    match std::fs::remove_file(sysproxy_path(layout)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::domain::error::AppError::storage(STAGE, e)),
+    }
 }
 
 pub fn load_core(layout: &Layout) -> AppResult<Option<CoreJournal>> {

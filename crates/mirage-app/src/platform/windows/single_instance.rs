@@ -102,14 +102,16 @@ impl Drop for SingleInstance {
     }
 }
 
-fn signal_primary(event_name: &HSTRING) {
+fn signal_primary(event_name: &HSTRING) -> bool {
     // SAFETY: opens and closes a temporary handle; absent primary is harmless.
     unsafe {
         if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, event_name) {
-            let _ = SetEvent(event);
+            let sent = SetEvent(event).is_ok();
             let _ = CloseHandle(event);
+            return sent;
         }
     }
+    false
 }
 
 fn object_name(kind: &str, suffix: &str) -> HSTRING {
@@ -129,6 +131,7 @@ pub fn request_shutdown() -> io::Result<()> {
     let name = object_name("SingleInstance", &suffix);
     let event = object_name("Quit", &suffix);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut sent = false;
     loop {
         // SAFETY: probes existence without taking ownership; closes immediately.
         match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name) } {
@@ -138,7 +141,9 @@ pub fn request_shutdown() -> io::Result<()> {
             Err(e) if e.code().0 as u32 & 0xffff == ERROR_FILE_NOT_FOUND.0 => return Ok(()),
             Err(e) => return Err(io::Error::other(e)),
         }
-        signal_primary(&event);
+        if !sent {
+            sent = signal_primary(&event);
+        }
         if std::time::Instant::now() >= deadline {
             return Err(io::Error::other("请从托盘退出 Mirage，再重试安装或卸载"));
         }

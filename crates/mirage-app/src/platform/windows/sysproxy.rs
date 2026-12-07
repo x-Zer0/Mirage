@@ -76,11 +76,14 @@ pub fn read() -> io::Result<ProxySettings> {
             &mut len,
         )
         .map_err(io::Error::other)?;
+        // Release all three WinINet buffers even if one value cannot be decoded.
+        let [server, bypass, autoconfig_url] =
+            [1, 2, 3].map(|index| take_string(options[index].Value.pszValue));
         Ok(ProxySettings {
             flags: options[0].Value.dwValue,
-            server: take_string(options[1].Value.pszValue),
-            bypass: take_string(options[2].Value.pszValue),
-            autoconfig_url: take_string(options[3].Value.pszValue),
+            server: server?,
+            bypass: bypass?,
+            autoconfig_url: autoconfig_url?,
         })
     }
 }
@@ -127,14 +130,14 @@ fn option_list(options: &mut [INTERNET_PER_CONN_OPTIONW; 4]) -> INTERNET_PER_CON
 }
 
 /// Copies and frees a WinINet-allocated string; empty strings become `None`.
-unsafe fn take_string(p: PWSTR) -> Option<String> {
+unsafe fn take_string(p: PWSTR) -> io::Result<Option<String>> {
     if p.is_null() {
-        return None;
+        return Ok(None);
     }
     // SAFETY: WinINet returned a NUL-terminated GlobalAlloc'd buffer that we own.
-    let text = unsafe { p.to_string() }.ok();
+    let text = unsafe { p.to_string() }.map_err(io::Error::other);
     let _ = unsafe { GlobalFree(Some(HGLOBAL(p.0.cast()))) };
-    text.filter(|s| !s.is_empty())
+    text.map(|s| (!s.is_empty()).then_some(s))
 }
 
 fn wide(s: Option<&str>) -> Vec<u16> {

@@ -191,7 +191,6 @@ impl AppCore {
                 } else {
                     // A failed user connect may follow a crash; never leave the
                     // system proxy pointing at a port nobody listens on.
-                    self.release_sysproxy();
                     // The status names the failure; the error bar carries the
                     // detail (which may include the core's log tail).
                     let reason = if e.kind == AppErrorKind::ServiceUnavailable {
@@ -202,6 +201,7 @@ impl AppCore {
                     self.view.runtime = RuntimeStatus::Failed(reason);
                     self.refresh_scripts_view();
                     self.view.notice = Some(error_notice(&e).with_retry(Retry::Connect));
+                    self.release_sysproxy();
                 }
             }
             Err(_) => {}
@@ -216,6 +216,18 @@ impl AppCore {
 
     /// User disconnect: system proxy first, then the core (§11.4).
     pub(super) fn disconnect(&mut self) {
+        if self.view.runtime == RuntimeStatus::Stopping {
+            return;
+        }
+        if !self.release_sysproxy() {
+            self.after_proxy_restore = super::supervise::AfterProxyRestore::Disconnect;
+            return;
+        }
+        self.after_proxy_restore = Default::default();
+        self.finish_disconnect();
+    }
+
+    pub(super) fn finish_disconnect(&mut self) {
         self.cancel_queued_revision();
         self.view_dirty = true;
         self.connected_since = None;
@@ -226,7 +238,6 @@ impl AppCore {
         }
         self.generation += 1;
         self.restart_attempts = 0;
-        self.release_sysproxy();
         self.update_tun_state(false);
         self.view.groups.clear();
         self.reset_delay_tests();

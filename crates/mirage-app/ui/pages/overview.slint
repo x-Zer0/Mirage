@@ -13,6 +13,7 @@ export component OverviewPage inherits VerticalLayout {
     // in-out: the Switch writes it on toggle; a one-way binding would break.
     in-out property <bool> system-proxy-wanted;
     in property <bool> system-proxy-active;
+    in property <bool> system-proxy-restore-failed;
     in-out property <bool> tun-wanted;
     in property <bool> tun-active;
     in property <bool> service-installed;
@@ -31,6 +32,8 @@ export component OverviewPage inherits VerticalLayout {
     callback connect();
     callback disconnect();
     callback set-system-proxy(bool);
+    callback retry-system-proxy-restore();
+    callback open-proxy-settings();
     callback check-connectivity();
     callback set-routing-mode(int);
 
@@ -96,16 +99,33 @@ export component OverviewPage inherits VerticalLayout {
                         horizontal-stretch: 1;
                         Text { text: "系统代理"; color: Theme.text; font-weight: 600; }
                         Text {
-                            text: root.system-proxy-active ? "已指向 127.0.0.1:" + root.mixed-port
+                            text: root.system-proxy-restore-failed ? "恢复失败"
+                            : root.system-proxy-active ? "已指向 127.0.0.1:" + root.mixed-port
                             : root.system-proxy-wanted ? "连接后自动开启"
                             : "未开启";
-                            color: Theme.text-muted;
+                            color: root.system-proxy-restore-failed ? Theme.danger : Theme.text-muted;
                         }
                     }
                     Switch {
                         checked <=> root.system-proxy-wanted;
                         accessible-label: "系统代理";
                         toggled => { root.set-system-proxy(self.checked); }
+                    }
+                }
+                if root.system-proxy-restore-failed: HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Button {
+                        text: "重试恢复";
+                        icon: @image-url("../../assets/icons/lucide/refresh-cw.svg");
+                        colorize-icon: true;
+                        clicked => { root.retry-system-proxy-restore(); }
+                    }
+                    Button {
+                        text: "Windows 代理设置";
+                        icon: @image-url("../../assets/icons/lucide/settings.svg");
+                        colorize-icon: true;
+                        clicked => { root.open-proxy-settings(); }
                     }
                 }
                 HorizontalLayout {

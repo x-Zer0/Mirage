@@ -20,6 +20,9 @@ pub(super) fn wire_tray(window: &MainWindow, tray: &AppTray, commands: mpsc::Sen
     let c = commands.clone();
     tray.on_show_window(move || {
         if let (Some(w), Some(t)) = (w.upgrade(), t.upgrade()) {
+            if t.get_system_proxy_restore_failed() {
+                w.set_page(0);
+            }
             show_window(&w, &t, &c);
         }
     });
@@ -59,14 +62,35 @@ pub(super) fn wire_tray(window: &MainWindow, tray: &AppTray, commands: mpsc::Sen
     let c = commands.clone();
     tray.on_set_routing_mode(move |i| send_mode(&c, i));
 
-    tray.on_quit_app(move || quit(&commands));
+    let w = window.as_weak();
+    let t = tray.as_weak();
+    tray.on_quit_app(move || quit(w.clone(), t.clone(), commands.clone()));
 }
 
-fn quit(commands: &mpsc::Sender<Command>) {
-    // The core stops after the event loop returns (main.rs); quitting the
-    // loop first keeps the UI responsive while the core shuts down.
-    let _ = commands.try_send(Command::Quit);
-    let _ = slint::quit_event_loop();
+fn quit(
+    window: slint::Weak<MainWindow>,
+    tray: slint::Weak<AppTray>,
+    commands: mpsc::Sender<Command>,
+) {
+    if SHARED.with_borrow_mut(|s| std::mem::replace(&mut s.quit_pending, true)) {
+        return;
+    }
+    let task = slint::spawn_local(async move {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let sent = commands.send(Command::Quit(reply)).await.is_ok();
+        if sent && result.await.unwrap_or(false) {
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        SHARED.with_borrow_mut(|s| s.quit_pending = false);
+        if let (Some(w), Some(t)) = (window.upgrade(), tray.upgrade()) {
+            show_window(&w, &t, &commands);
+        }
+    });
+    if let Err(e) = task {
+        SHARED.with_borrow_mut(|s| s.quit_pending = false);
+        tracing::error!(error = %e, "quit request could not be scheduled");
+    }
 }
 
 /// Closing the window hides it to the tray (§17.2), with a one-time hint;
@@ -76,8 +100,10 @@ pub(super) fn wire_close(window: &MainWindow, tray: &AppTray, commands: mpsc::Se
     window.window().on_close_requested(move || {
         let (to_tray, hint_shown) = SHARED.with_borrow(|s| (s.close_to_tray, s.close_hint_shown));
         if !to_tray {
-            quit(&commands);
-            return slint::CloseRequestResponse::HideWindow;
+            if let Some(t) = t.upgrade() {
+                t.invoke_quit_app();
+            }
+            return slint::CloseRequestResponse::KeepWindowShown;
         }
         if let Some(t) = t.upgrade() {
             t.set_window_visible(false);
